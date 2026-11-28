@@ -8,7 +8,7 @@ Ogni riga è una fase **separata**: un fallimento non contagia le altre, e «non
 Legenda: **Verificato** = c'è una prova ripetibile nel repository o nel log; **Fallito** = c'è una
 prova di errore; **Non testato** = nessuno l'ha ancora eseguito (serve un'azione sul device).
 
-Ultimo aggiornamento: **2026-11-25**. Le righe sono state rieseguite sul device; **contare i download
+Ultimo aggiornamento: **2026-11-28**. Le righe sono state rieseguite sul device; **contare i download
 riusciti, non l'exit code del ciclo**: i venti giri del 25/11 sono arrivati in fondo con venti
 `download fallito`, perché `HOST=` puntava al PC di sviluppo (`.14`) e non al server (`.187`).
 
@@ -85,6 +85,7 @@ riusciti, non l'exit code del ciclo**: i venti giri del 25/11 sono arrivati in f
 | C7 | Uso dell'interfaccia mentre il ciclo gira | **Parziale** | il pannello copre KUAL a ogni giro; lo stop è immediato; warm-up di 3 disegni a 5 s | resta una corsa fra due disegni |
 | C9 | Lettura batteria per la misura di autonomia | **Verificato** | `inventory` 2026-11-15: `batteria exit=0: <vuoto>` (nessun `capacity`) e poi `95`/`97` dal ripiego `powerd_test -s`; `dmesg`: `Battery: Resume … RSOC=97` | il valore va letto **prima e dopo** un run con download riusciti: non è ancora stato fatto |
 | C10 | Backoff con il server irraggiungibile | **Non testato** | codice: dopo 3 download falliti l'attesa va a 300 → 600 → 1200 → 1800 s; `/next` muto → `[panel] refresh_seconds` (90 s) | da provare sul device fermando il server apposta |
+| C11 | Autonomia con la cadenza reale (90 s) | **Parziale** | osservazione d'uso (registrata il 2026-11-28): pannello nativo a 90 s con il Wi-Fi associato durante lo standby ⇒ **batteria esaurita in ~1 giorno**; è coerente con ~660 risvegli nella fascia diurna, ognuno con resume + download + `eips -f -g` | è una stima a occhio, non un delta percentuale, e vale **per quella cadenza**: prima di cambiarla va registrata la percentuale prima/dopo (C9), perché la cadenza è la leva che sposta l'autonomia di un ordine di grandezza |
 
 ## Come aggiornare questa matrice
 

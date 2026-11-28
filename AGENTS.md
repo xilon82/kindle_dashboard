@@ -269,15 +269,21 @@ menu; anche `cycle` sospende a ogni giro, con lo stesso allarme armato prima di 
 scrittura fallita non lascia il device in standby. Il recupero è USB + `dashboard.log`. Le prove sono
 `images` (formati), `loop` (persistenza) e `cycle` (download + disegno + ripresa RTC: 3 giri e due run da
 20 giri completi il 2026-11-15). Resta da registrare la batteria prima/dopo di un run **con i download
-che riescono**, che è la misura che decide se il ciclo conviene al browser.
+che riescono**, che è il numero che permette di confrontare due configurazioni. L'autonomia reale però
+è già misurata a occhio: a 90 s, con il Wi-Fi associato durante lo standby, la batteria dura **circa
+un giorno** (uso reale, matrice C11). Il conto è coerente con ~660 risvegli nella fascia diurna, ognuno
+con resume + download + `eips -f -g`: è il motivo per cui la cadenza (5-15 minuti) è l'unica leva che
+sposta l'autonomia di un ordine di grandezza, e il prezzo è l'ora nel PNG, che invecchia di quanto si
+allunga l'intervallo.
 
 Rapporto con le prove, fase per fase: `docs/kindle4-investigation.md`,
 `docs/kindle4-wifi-suspend-investigation.md` e `docs/kindle4-test-matrix.md`.
 Strumenti: `kindle/inspect_png.py` (formato/depth/interlace), `kindle/make_test_images.py` (scheda
 con timestamp + varianti in `cache/testimages`).
 
-Ancora da confermare: comportamento della batteria con il pannello nativo per giorni e con la pagina
-aperta per ore.
+Ancora da confermare: la percentuale prima/dopo di un run controllato (C9), il consumo della pagina
+aperta per ore (B4), e se spegnere la radio durante lo standby sposta davvero il conto (W4: `cmState`
+prova lo stato, non i mA).
 
 ## File → per chi
 
