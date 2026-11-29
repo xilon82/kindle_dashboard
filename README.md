@@ -3,8 +3,8 @@
 Pannello e-ink per un Kindle jailbroken: **meteo**, **mare**, **Google Calendar**, **raccolta
 differenziata** e **partenze dei treni** vengono raccolti sul PC e disegnati in un PNG da 600x800
 (risoluzione nativa del Kindle 4/Touch).
-Il Kindle non esegue codice del progetto: scarica il PNG via WiFi e lo mostra a schermo intero con
-FBInk. Un pannello non deve mai bloccarsi, quindi ogni sezione ha un fallback.
+Il Kindle non esegue codice del progetto: scarica il PNG via Wi-Fi e lo mostra a schermo intero con
+`eips`. Un pannello non deve mai bloccarsi, quindi ogni sezione ha un fallback.
 
 ![Il pannello sul Kindle](docs/preview.png)
 
@@ -15,8 +15,9 @@ offline con `python docs/make_preview.py`: nessuna rete, nessun `config.toml`.
 ## Requisiti
 
 - **Docker + Compose** (percorso principale: vedi [Avvio con Docker](#avvio-con-docker-percorso-principale)) — *oppure* PC con **Python 3.11+** per sviluppo, anteprime e gate (verificato su Windows 11, Python 3.13).
-- Kindle jailbroken con **KUAL** installato e **KOReader** (fornisce il binario `fbink`), collegato
-  alla stessa rete del PC. Verificato su un Kindle 4 (`reader.lua` riporta `device Kindle4`,
+- Kindle jailbroken con **KUAL** installato, collegato alla stessa rete del PC (KOReader non serve: il
+  disegno usa `eips`, presente nel firmware, mentre il `fbink` di KOReader è compilato senza supporto
+  immagini). Verificato su un Kindle 4 (`reader.lua` riporta `device Kindle4`,
   600x800 @ 167 dpi). Attenzione: il Kindle 4 ha solo Wi-Fi **2.4 GHz**, quindi il PC deve essere
   raggiungibile da quell'SSID (stessa subnet).
 - Nessuna API key: meteo e mare da Open-Meteo, treni da Transitous.
@@ -303,7 +304,7 @@ curl http://localhost:8787/panel.png -o /tmp/test.png && file /tmp/test.png
 # Sul target
 git clone <repo-url> kindle_dashboard
 cd kindle_dashboard
-git checkout docker-support        # o tag di release
+git checkout main                 # oppure il tag della release
 cp config.example.toml config.toml
 vim config.toml                    # lat/lon, calendari, treni, ecc.
 docker compose up -d
@@ -392,7 +393,7 @@ Come è stato verificato il ciclo nativo — e con quali limitazioni — è in
 |---|---|
 | `docker compose up -d` | avvia il server nel container (percorso principale) |
 | `python -m kindle_dashboard render [-o preview.png]` | genera il PNG una volta |
-| `python -m kindle_dashboard serve` | serve `/panel.png` e `/health` senza Docker (sviluppo) |
+| `python -m kindle_dashboard serve` | serve `/panel.png` (con `?h=`), `/panel.html`, `/health` e `/next` senza Docker (sviluppo) |
 | `python -m kindle_dashboard resolve-station "Genova Brignole"` | trova lo `stop_id` |
 | `.\kindle\deploy.ps1 [-DryRun] [-TestImages]` | copia l'estensione KUAL sul Kindle (con o senza le varianti di formato) |
 | `python kindle\inspect_png.py <file>` | formato, dimensione, modo, profondità e interlace di un'immagine |
@@ -414,7 +415,7 @@ locale e non leggono `config.toml`.
 | L'IP del server cambia e il pannello smette di aggiornarsi | l'indirizzo è scritto in `HOST=` sul device: mettilo in `[server] device_host` con un IP **riservato dal router**, poi rilancia `.\kindle\deploy.ps1`. Il deploy prova `/health` e avvisa se il server non risponde |
 | Dal browser del Kindle "impossibile connettersi" | la rete è classificata **Public** da Windows e la regola `Private` non si applica: lancia `kindle\allow-lan.ps1` come amministratore (riclassifica la rete e apre la porta). Se alterni 2.4/5 GHz, usa `-AnyProfile`: il profilo firewall è per SSID, quindi cambiando banda la regola `Private` smetterebbe di valere |
 | Il Kindle non vede la rete Wi-Fi del PC | SSID a 5 GHz: il Kindle 4 ha solo radio 2.4 GHz, collegalo all'SSID 2.4 GHz dello stesso router (stessa subnet, senza "AP isolation") |
-| PNG scaricato ma schermo bianco/nero | `fbink` non parte: prova a mano sul device `fbink -q -c -g file=/mnt/us/dashboard/panel.png -W GC16` e leggi `/mnt/us/dashboard/dashboard.log` |
+| PNG scaricato ma schermo bianco/nero | `eips` non ha disegnato: prova a mano sul device `eips -c` e poi `/usr/sbin/eips -f -g /mnt/us/dashboard/panel.png` (l'immagine deve essere 8 bit) e leggi `/mnt/us/dashboard/dashboard.log`, che riporta exit code e output sulla stessa riga |
 | Il pannello si ferma da solo | standby del Kindle o estensione fermata: rilancia da KUAL e verifica che `lipc-set-prop com.lab126.powerd preventScreenSaver 1` non dia errore |
 | Funziona anche con la regola assente | qualcos'altro sta aprendo la porta: vedi il comando sotto la tabella. Una regola `python.exe` su profilo `Public` è più larga di `kindle-dashboard PORT`, che apre una sola porta |
 | Si vede ancora la versione vecchia del pannello | il server in ascolto è un'istanza precedente: `Get-NetTCPConnection -LocalPort 8787 -State Listen` e chiudi quel PID; in più ricarica la pagina (l'HTML referenzia `/panel.png?t=<timestamp>` per evitare la cache del browser) |
@@ -457,8 +458,10 @@ Get-NetFirewallApplicationFilter | Where-Object { $_.Program -like '*python*' } 
   Trastevere, Ostiense o Tuscolana. Con `trains.stop_details = true` quelle fermate compaiono su **una
   riga** sotto il treno: se non ci stanno si scartano prima quelle non elencate in
   `trains.stop_priority` (una richiesta HTTP per treno mostrato).
-- Lo script lato device (`dashboard.sh`) è stato provato con `deploy.ps1 -DryRun` e non ancora su
-  schermo: `fbink`, `wget` e `lipc-set-prop` vanno confermati sul singolo firmware.
+- Il ciclo nativo è verificato sul device (risvegli RTC di ~91 s con uptime continuo e due run da 20
+  giri completati il 2026-11-15): restano da misurare la batteria prima/dopo di un run con download
+  riusciti e il consumo della pagina aperta per ore. Prove e limitazioni:
+  [docs/kindle4-test-matrix.md](docs/kindle4-test-matrix.md).
 
 ## Sviluppo
 

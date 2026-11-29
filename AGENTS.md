@@ -32,7 +32,7 @@ config.toml -> collect() -> PanelData -> render_panel() -> PNG / HTTP
 | `cache.py` | persistere l'ultimo payload buono | contenere modelli |
 | `model.py` | dataclass immutabili | importare Pillow |
 | `render/*` | disegnare `PanelData` | fare I/O di rete |
-| `server.py` | HTTP: `/panel.png` (con `?h=`), `/health`, `/next` (secondi al prossimo giro) + cache del PNG in memoria | contenere layout |
+| `server.py` | HTTP: `/panel.png` (con `?h=`), `/panel.html`, `/health`, `/next` (secondi al prossimo giro) + riuso breve dei dati raccolti | contenere layout |
 | `__main__.py` | CLI sottile | logica di dominio |
 
 ### Invarianti

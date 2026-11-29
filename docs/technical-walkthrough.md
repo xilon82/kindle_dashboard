@@ -21,19 +21,22 @@ un interprete Python, e compilare Pillow per ARM con le dipendenze dell'epoca è
 
 ```
 PC (Windows, sempre accesso)                    Kindle (thin client)
-raccolta dati → rendering PNG 600×720  ───────▶ browser che ricarica la pagina
-servito via HTTP sulla LAN                      (nessun codice sul device)
+raccolta dati → rendering PNG ───────┬─────────▶ ciclo KUAL: wget → eips → sospensione RTC
+servito via HTTP sulla LAN           │           (600x800, visualizzazione predefinita)
+                                     └─────────▶ browser con meta refresh (ripiego, 600x720)
 ```
 
 Conseguenze di progetto:
 
 - tutta la logica sta sul PC, in Python 3.11+ con **sole dipendenze `pillow` e `tzdata`**;
-- il PNG è prodotto **alla risoluzione del pannello**: il device non ridimensiona, non impagina,
-  non interpreta CSS oltre il minimo;
-- l'aggiornamento è un `<meta http-equiv="refresh">`: una tecnologia del 1996, ma l'unica cosa che
-  il browser del Kindle capisce in modo affidabile.
+- il PNG è prodotto **alla risoluzione richiesta**: 600x800 per il ciclo nativo (`/panel.png?h=800`,
+  il framebuffer intero) e 600x720 per il browser, dove la barra degli indirizzi ne toglie ~70. Il
+  device non ridimensiona, non impagina, non interpreta CSS oltre il minimo;
+- il ciclo nativo prende la cadenza da `/next` e sospende il device con l'allarme RTC; il browser usa
+  un `<meta http-equiv="refresh">`, una tecnologia del 1996 ma l'unica che il suo motore capisce in
+  modo affidabile.
 
-### Perché il browser (e a che punto è il framebuffer)
+### Dal framebuffer al ciclo nativo (e perché il browser resta il ripiego)
 
 La strada "nativa" (disegnare i pixel direttamente sul framebuffer) è stata a lungo considerata
 impraticabile. La verifica del 2026-11-14 ha mostrato che il colpevole non era il formato, ma il
@@ -75,7 +78,7 @@ Flusso unidirezionale, nessun ciclo:
 config.toml
     │
     ▼
-collect() ──► PanelData ──► render_panel() ──► PNG ──► HTTP ──► browser del Kindle
+collect() ──► PanelData ──► render_panel() ──► PNG ──► HTTP ──► ciclo nativo / browser
     │
     ├── sources/weather.fetch_payload() → parse()
     ├── sources/marine.fetch_payload() → parse()
@@ -95,13 +98,13 @@ collect() ──► PanelData ──► render_panel() ──► PNG ──► H
 | `cache.py` | persistere l'ultimo payload buono | contenere modelli |
 | `model.py` | dataclass immutabili | importare Pillow |
 | `render/*` | disegnare `PanelData` | fare I/O di rete |
-| `server.py` | HTTP e ciclo di vita del PNG | contenere layout |
+| `server.py` | HTTP (`/panel.png` con `?h=`, `/panel.html`, `/health`, `/next`), ciclo di vita del PNG, ricalcolo di `night` all'istante del render | contenere layout |
 | `__main__.py` | CLI sottile (`render`, `serve`, `resolve-station`) | logica di dominio |
 
 ### Le invarianti che tengono in piedi tutto
 
-L'elenco completo è in `AGENTS.md` (dieci voci, comprese le regole di misura e di cedimento del
-renderer). Qui le tre che, se saltano, si vedono subito nel PNG.
+L'elenco completo è in `AGENTS.md` (comprese le regole di misura e di cedimento del renderer). Qui le
+tre che, se saltano, si vedono subito nel PNG.
 
 1. **`fetch_payload` e `parse` sono separati** in ogni sorgente.
    Non è pedanteria: è ciò che permette di salvare il **payload grezzo** in cache e ri-analizzarlo
@@ -128,7 +131,8 @@ PanelData(
     generated_at,        # quando sono stati raccolti i dati (footer: "dati HH:MM")
     timezone,
     rendered_at,         # quando è stato disegnato il PNG (l'orologio grande)
-    night,               # modalità notte: al posto dell'ora compare NOTTE
+    night,               # modalità notte: al posto dell'ora compare NOTTE; il server la ricalcola
+                         # all'istante del render, perché i dati possono essere più vecchi dell'ora
     weather, weather_sync,
     sea, sea_sync,        # None = mare spento o senza dati: nessun blocco disegnato
     events, events_sync,
@@ -314,9 +318,12 @@ mentre una richiesta scrive.
 ### 5.1 Tela e sistema di misura
 
 `Image.new("L", size, "white")`: **scala di grigi 8 bit**, non "1" (bianco/nero puro). I pannelli
-e-ink mostrano ~16 livelli, quindi l'antialiasing del testo resta leggibile senza dithering. Il PNG
-viene poi scalato dal browser, l'unico che conosce il suo viewport: per questo il canvas è
-**600×720** e non 600×800 (la barra degli indirizzi "mangia" ~70 px).
+e-ink mostrano ~16 livelli, quindi l'antialiasing del testo resta leggibile senza dithering. Il
+renderer **non ridimensiona**: la tela è quella richiesta. Per il browser è **600×720**, perché la
+barra degli indirizzi "mangia" ~70 px; per il ciclo nativo è **600×800**, il framebuffer intero
+(`/panel.png?h=800`, altezza validata fra 200 e 1600). Con 720 il device lasciava visibili gli ultimi
+80 px di KUAL («pagina 1 di 2»), ed è il motivo per cui il parametro esiste. Il server prende la
+larghezza da `panel.width` e l'altezza da `?h=` quando è valida, altrimenti da `panel.height`.
 
 Tutte le misure derivano da un solo fattore:
 
@@ -327,12 +334,13 @@ style.px(44)  → round(44 * scale)
 
 Cambiando la risoluzione in configurazione il layout si adatta senza toccare le costanti. Dettaglio:
 `DEFAULT_SIZE = (600, 800)` in `render/panel.py` è solo il default della funzione; CLI e server
-passano sempre `config.panel.width/height`.
+passano le dimensioni richieste, e il server può sostituire l'altezza con un `?h=` valido.
 
 ### 5.2 Font
 
-`fonts.load(size, bold=…)` è una funzione pura con `@functools.cache`: cerca in ordine i TTF di
-sistema, accetta un override da configurazione (`[render] font`/`font_bold`) e **non fallisce mai**.
+`fonts.load(size, bold=…)` è una funzione pura con `@functools.cache`: prova nell'ordine l'override
+di configurazione (`[render] font`/`font_bold`), il TTF **spedito nel pacchetto** e i TTF di sistema,
+e **non fallisce mai**.
 
 La ricerca è **multipiattaforma**: `%WINDIR%\Fonts` su Windows, `/System/Library/Fonts` e
 `/Library/Fonts` su macOS, `/usr/share/fonts/truetype/{dejavu,liberation,noto}` (più
@@ -390,9 +398,9 @@ percorso dentro il repo, non `C:\WINDOWS\Fonts\…`. Aggiornare il font (o cambi
 significa rifare **tutte** le misure: si rigenera `preview.png` e si guarda, non si torna a tarare a
 occhio.
 
-Restano due troncamenti che sono **del layout**, non del font: gli eventi oltre ~26 caratteri nella
-colonna da 60% e le fermate che eccedono la riga dei treni. Quelli vanno affrontati con le regole di
-cedimento, non cambiando font.
+Restano due troncamenti che sono **del layout**, non del font: gli eventi che non stanno nemmeno su
+due righe nella colonna da 60% (circa 26 caratteri per riga) e le fermate che eccedono la riga dei
+treni. Quelli vanno affrontati con le regole di cedimento, non cambiando font.
 
 Attenzione alle conseguenze sui layout: con un font diverso cambiano **tutte** le misure, quindi le
 regole di cedimento (icona del titolo, riga dei dettagli, colonne dei treni) vanno tenute: sono l'unico
@@ -565,9 +573,13 @@ stesse posizioni.
   versione vecchia continua a servire e sembra che le modifiche non abbiano effetto (bug reale,
   costato un paio di "riavvii" fantasma). Ora una seconda istanza fallisce con `WinError 10048` e la
   CLI stampa *"porta 8787 non disponibile: chiudi l'istanza già in ascolto"*.
-- **Endpoint**: `/panel.png`, `/panel.html` (equivalente a `/`), `/health`; tutto il resto 404.
+- **Endpoint**: `/panel.png` (accetta `?h=` per l'altezza dei client nativi), `/panel.html`
+  (equivalente a `/`), `/health`, `/next` (secondi al prossimo giro); tutto il resto 404.
 - **`PanelService`**: un `Lock` protegge raccolta + rendering; l'immagine viene serializzata in un
-  `BytesIO` con `PNG, optimize=True`.
+  `BytesIO` con `PNG, optimize=True`. `png(height)` sostituisce `rendered_at` con l'istante della
+  richiesta e **ricalcola `night`**: i dati possono essere vecchi di un'ora, l'orologio no.
+- **`/next`**: è la cadenza che il ciclo nativo usa come durata della sospensione; la risposta arriva
+  da `schedule.refresh_seconds`, così giorno e notte restano decisi in un solo posto.
 - **Nessun TTL sui dati**, solo una **guardia anti-doppione di 5 s**: se telefono e Kindle chiedono il
   PNG nello stesso istante si raccoglie una volta sola. Un TTL "vero" (es. 300 s) creerebbe il
   disallineamento classico: pagina ricaricata a 88 s → dati ancora in cache, ricaricata a 178 s →
@@ -611,6 +623,10 @@ intervallo di un'ora e resterebbe in modalità notte fino alle **07:29**. Con il
 
 Effetto collaterale utile: la data a mezzanotte non resta indietro, perché il primo refresh notturno
 cade esattamente sul confine delle 23:00 e poi ogni ora.
+
+`is_night()` non serve solo a scegliere l'intervallo: `collect()` la usa per l'anteprima, mentre il
+server la **ricalcola all'istante del render** — un PNG servito da dati vecchi deve mostrare `NOTTE`
+se è notte adesso, non se lo era quando è partita la raccolta.
 
 Configurazione collegata (una sola fonte di verità):
 
@@ -666,9 +682,10 @@ il browser è il ripiego.
   **Senza questo blocco KUAL non elenca l'estensione**, senza errori né voci grigie: la differenza
   rispetto all'estensione di KOReader (che funziona) era tutta lì.
 - `menu.json`: voci con `action` assoluto (`/mnt/us/extensions/dashboard/dashboard.sh`) e `params`;
-  l'ordine è il campo `priority`. Prime due: *Avvia pannello (ciclo RTC)* e *Ferma ciclo*; poi
-  diagnostica (*Verifica server*, *Diagnostica*, *Inventario*, *Mostra panel.png*, schermo accesso) e
-  infine i test (immagini, ciclo di ripiego, 3/20 giri, Wi-Fi, RTC).
+  l'ordine è il campo `priority`. Prime due: *Avvia pannello (ciclo RTC)* e *Ferma ciclo*; poi la
+  diagnostica (*Verifica server*, *Diagnostica*, *Inventario*, *Mostra panel.png*, *Tieni schermo
+  acceso*, *Riattiva salvascherino*); infine i test (*Ciclo di ripiego 30 s*, *Test immagini*, 3/20
+  giri, Wi-Fi, RTC).
 - `dashboard.sh` (generato da `deploy.ps1` da un template): risolve i binari **scorrendo il `PATH` a
   mano** (BusyBox 1.7.2 non ha `command -v`), scarica con `wget` sotto watchdog (`wget -T` non esiste),
   verifica la firma PNG, disegna con `eips`, sospende con `rtc1/wakealarm` + `/sys/power/state`, e
@@ -734,10 +751,11 @@ I payload veri stanno in `tests/fixtures/` (`weather_openmeteo.json`, `marine_op
 | `test_sea.py` | parsing Open-Meteo Marine, scala Douglas (forza e parola), campi mancanti, coordinate della richiesta |
 | `test_weather.py` | parsing Open-Meteo (nodi, direzione del vento, umidità), campi mancanti, codici WMO, unità e campi della richiesta |
 | `test_trains.py` | partenze passate, ritardo, binario, cancellazioni, filtro, fermate da `/trip` |
-| `test_collect.py` | sezioni non configurate, fallback su cache con `stale=True` (meteo, differenziata, mare) |
+| `test_collect.py` | sezioni non configurate, fascia notturna applicata da `collect()`, fallback su cache con `stale=True` (meteo, differenziata, mare) |
 | `test_calendar.py` | `BYDAY`/`COUNT`, `EXDATE`, override `RECURRENCE-ID`, annullato, `TZID` sconosciuto, URL embed |
 | `test_waste.py` | ricorrenze e giorni della differenziata |
-| `test_server.py` | `/health`, `/panel.png`, `/panel.html`, 404, porta non rubabile, guardia anti-doppione |
+| `test_server.py` | `/health`, `/panel.png`, `/panel.html`, `/next`, 404, altezza `?h=` (valida 200-1600, passa al renderer), porta non rubabile, guardia anti-doppione |
+| `test_fonts.py` | TTF spedito presente e usato da `load()`, `OFL.txt` accanto ai binari, ordine dei ripieghi, copertura di `REQUIRED_GLYPHS` |
 | `test_kindle_scripts.py` | `menu.json` allineato ai rami del `case`, azione deployata, template in LF, graffe bilanciate, un solo segnaposto per valore, `deploy.ps1` che rende `HOST`/`PORT`/`REFRESH_SECONDS` da config, opzioni assenti in BusyBox 1.7.2, ciclo nativo come prima voce, ripiego di cadenza e backoff |
 
 Il numero di test non è scritto qui apposta: cambia a ogni modifica e un conteggio fisso invecchia
@@ -753,12 +771,15 @@ subito (era già successo). Il totale lo stampa `python -m pytest -q`.
 | I test non importano il package | pytest non aggiunge la root al `sys.path` | `pythonpath = ["."]` |
 | L'ora si sovrappone al nome del treno | colonne a pixel fissi | larghezze da `getlength` |
 | `0.5m` accanto a "quasi calmo" e gradi 8-9 assenti | tabella Douglas sfasata di un grado rispetto a quella ufficiale, classificata sull'altezza arrotondata | soglie 0,10 / 0,50 / 1,25 / 2,50 / 4 / 6 / 9 / 14 sul valore del dato, centimetri sotto i 10 cm (`_state`, `height_label`) |
-| `Image support is disabled in this FBInk build` | build MINIMAL di KOReader | `eips`, poi il browser |
-| `eips` esce con 0 e lo schermo resta bianco | il firmware non rende i PNG | passaggio al browser |
+| `Image support is disabled in this FBInk build` | build MINIMAL di KOReader | `eips` (percorso nativo), browser come ripiego |
+| `eips` esce con 0 e lo schermo resta bianco | il test era falsato: framework fermato **e** formati sbagliati insieme | framework sempre avviato, PNG `L` 8 bit (`eips -f -g`) |
+| Sul device restano scoperti gli ultimi 80 px (si legge «pagina 1 di 2» di KUAL) | il ciclo chiedeva la tela del browser, 600x720 | `/panel.png?h=800`, altezza validata (200-1600) |
+| Il container continua a disegnare col font vecchio | immagine ricostruita ma container creato prima | `docker rm -f kindle-dashboard` + `docker compose up -d` |
+| L'anteprima sul PC è integra, il PNG del container tronca | PC e container misuravano font diversi (Segoe UI vs Liberation) | TTF `LiberationSans-*` spedito nel pacchetto e primo candidato di `load()` |
 | Schermo bianco + USB sparita + riavvio | framework fermato = niente modalità archivio | non fermare il framework |
 | "Dashboard" invisibile in KUAL | `config.xml` senza `<menus>` | blocco `<menus>` |
 | "già in esecuzione" e nulla parte | `dashboard.pid` orfano | liveness con `kill -0` |
-| Le modifiche "non hanno effetto" | una seconda istanza rubava la porta | `allow_reuse_address = False` |
+| Le modifiche "non hanno effetto" | una seconda istanza rubava la porta, oppure il processo ha il codice vecchio in memoria | `allow_reuse_address = False`; verifica `Get-NetTCPConnection -LocalPort 8787 -State Listen` e `StartTime` del PID, poi riavvia |
 | Il telefono mostra il pannello vecchio | `<img>` con URL fisso | cache-buster `?t=<epoch>` |
 | Il deploy "riuscito" non copiava nulla | `Select-Object -First N` ha ucciso lo script | non filtrare l'output |
 | Accenti corrotti negli script del Kindle | `Get-Content -Raw` legge UTF-8 come ANSI | `ReadAllText(..., UTF8)` + LF |
@@ -774,7 +795,9 @@ subito (era già successo). Il totale lo stampa `python -m pytest -q`.
 | test | `python -m pytest -q` |
 | anteprima giorno | `python -m kindle_dashboard render -o preview.png` |
 | anteprima notte | `python -m kindle_dashboard render --night -o preview-night.png` |
+| anteprima del README (dati inventati, offline) | `python docs/make_preview.py` |
 | avviare il server (percorso principale) | `docker compose up -d` |
+| ricostruire l'immagine e ricreare il container | `docker compose build` + `docker rm -f kindle-dashboard` + `docker compose up -d` |
 | avviare il server senza Docker (sviluppo) | `python -m kindle_dashboard serve` |
 | trovare uno `stop_id` | `python -m kindle_dashboard resolve-station "Santa Marinella"` |
 | deploy estensione | `.\kindle\deploy.ps1 [-DryRun] [-TestImages]` |
@@ -796,8 +819,10 @@ kindle_dashboard/
   model.py             dataclass frozen condivise
   collect.py           orchestrazione, cache, Sync
   cache.py             ultimo payload buono su disco (scrittura atomica)
-  server.py            HTTP, PanelService, html_panel
+  server.py            HTTP: /panel.png (con ?h=), /panel.html, /health, /next; PanelService
   __main__.py          CLI: render / serve / resolve-station
+  exceptions.py        SourceError e ConfigError (i tipi che attivano cache e messaggi)
+  timezone_utils.py    unico punto che crea ZoneInfo e interpreta gli istanti ISO
   sources/http.py      urllib con UA, timeout, retry mirato
   sources/values.py    lettura tollerante dei campi JSON opzionali
   sources/weather.py   Open-Meteo: fetch + parse + codici WMO (vento in nodi)
@@ -805,14 +830,17 @@ kindle_dashboard/
   sources/trains.py    Transitous: stoptimes, trip, geocode
   sources/calendar.py  parser ICS (folding, RRULE, EXDATE, RECURRENCE-ID)
   sources/waste.py     raccolta differenziata: finestra allineata ai giorni
-  render/fonts.py      ricerca TTF multipiattaforma: glifi richiesti e metriche vicine
+  render/fonts.py      ordine dei TTF (override → spedito → sistema) e copertura dei glifi
+  render/fonts/        LiberationSans-Regular/Bold.ttf + OFL.txt (SIL OFL 1.1)
   render/icons.py      glifi vettoriali: meteo (due toni), mare, umidità, vento, persona,
                        alba/tramonto, frecce, sezioni
-  render/layout.py     fit_text, divider, etichette di data, punti cardinali e nomi dei venti
+  render/layout.py     fit_text, wrap_text, divider, etichette di data, punti cardinali
   render/panel.py      composizione del pannello (righe miste testo+icona)
-kindle/                estensione KUAL + deploy.ps1 + allow-lan.ps1
+kindle/                estensione KUAL + deploy.ps1/serve.ps1/autostart.ps1/allow-lan.ps1
+                       + inspect_png.py e make_test_images.py (diagnostica)
 tests/                 pytest con fixture registrate
-docs/                  questo documento
+docs/                  technical-walkthrough.md (questo), kindle4-*.md, docker.md, venv.md,
+                       preview.png + make_preview.py (anteprima del README)
 ```
 
 ---

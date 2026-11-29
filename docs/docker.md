@@ -63,11 +63,11 @@ kindle-dashboard`: il nome del container è fissato da `container_name`, quindi 
 
 ## 3. I tre file del progetto
 
-| File | Righe | Cosa fa |
-|---|---|---|
-| `Dockerfile` | 49 | costruisce l'immagine in due stage, utente non-root, healthcheck, `ENTRYPOINT python -m kindle_dashboard` |
-| `docker-compose.yml` | 34 | orchestra il servizio: porta 8787, volumi, variabili d'ambiente, limiti di risorse |
-| `.dockerignore` | 21 | esclude dal build context `.venv/`, `cache/`, `tests/`, `docs/`, `kindle/`, `.git/`, i PNG e i `config*.toml` locali (contengono l'URL iCal segreto) |
+| File | Cosa fa |
+|---|---|
+| `Dockerfile` | costruisce l'immagine in due stage, utente non-root, healthcheck, `ENTRYPOINT python -m kindle_dashboard` |
+| `docker-compose.yml` | orchestra il servizio: porta 8787, volumi, variabili d'ambiente, limiti di risorse |
+| `.dockerignore` | esclude dal build context `.venv/`, `cache/`, `tests/`, `docs/`, `kindle/`, `.git/`, i PNG e i `config*.toml` locali (contengono l'URL iCal segreto) |
 
 Il *build context* è ciò che Docker invia al daemon per costruire l'immagine: tenerlo piccolo rende
 la build più veloce ed evita di spedire cache e segreti. `config.toml` è **escluso** dal contesto
@@ -129,13 +129,13 @@ risultato è molto più piccolo e ha meno superficie d'attacco. Nel runtime entr
 necessarie a `pillow` e `tzdata`; `tzdata` è installato anche a livello di sistema perché `ZoneInfo`
 lo usa senza passare da Python.
 
-I due pacchetti di font non sono decorazione: le colonne del pannello si dimensionano con
-`font.getlength`, quindi il font decide **quanto testo entra** nel PNG. `fonts-liberation` è la
-scelta primaria perché ha la metrica di Arial (1,05-1,08x il Segoe UI Semibold di sviluppo), mentre
-`DejaVuSans-Bold` è largo ~1,30x e con quello il pannello perdeva `REG 12519`, l'altezza dell'onda e
-due eventi su tre. `fonts-dejavu-core` resta installato solo come riserva di copertura dei glifi: se
-un carattere nuovo del pannello mancasse a Liberation, `fonts.load()` ricade su DejaVu invece che sul
-font incorporato di Pillow (che stampa quadratini).
+I font non sono decorazione: le colonne del pannello si dimensionano con `font.getlength`, quindi il
+font decide **quanto testo entra** nel PNG. Il font primario **viaggia nel pacchetto**
+(`kindle_dashboard/render/fonts/`: `LiberationSans-Regular/Bold.ttf` più `OFL.txt`), quindi il
+container e l'anteprima sul PC misurano lo stesso file. `fonts-liberation` è installato anche a
+livello di sistema come ripiego coerente (stessa metrica), mentre `DejaVuSans-Bold` è largo ~1,30x e
+con quello il pannello perdeva `REG 12519`, l'altezza dell'onda e due eventi su tre: `fonts-dejavu-core`
+resta solo come riserva di copertura dei glifi, se un carattere nuovo mancasse a Liberation.
 
 L'`ENTRYPOINT` è `python -m kindle_dashboard` e il `CMD` è `serve`: il container parte già come
 server, dalla cartella di lavoro `/home/appuser` dove sono copiati i sorgenti. Per un comando
