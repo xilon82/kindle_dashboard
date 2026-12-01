@@ -270,7 +270,11 @@ Confermato su un Kindle 4 (`Linux kindle 2.6.31-rt11-lab126`, FBInk lo identific
   fallimento, aspetta `CONNECTED` (`wait_wifi 15`), riprova e — se serve — chiama `wifi_on` e riprova
   ancora: il fallimento si conta solo se anche il recupero fallisce. Il `check` manuale delle 19:29 è
   riuscito (35.9 KB) ed è la prova che device e rete erano sani: un `check` che passa mentre il ciclo
-  fallisce è la firma di questo caso.
+  fallisce è la firma di questo caso. Il fix ha funzionato (5 recuperi in 45 minuti, con `wifi=PENDING` e
+  `wifi=READY`) ma ha scoperto il difetto successivo: alle 20:31 `wifi_on` è rimasto appeso **23 minuti**
+  dentro `lipc-get-prop` (nessun timeout), con il device sveglio e nessuna riga nel log fino allo stop
+  manuale. Ora ogni chiamata `lipc` passa da `lipc_get`/`lipc_set` con watchdog (3 s in lettura, 10 s in
+  scrittura) e l'attesa del Wi-Fi è di 20 s.
 
 Conseguenza di progetto: **il ciclo nativo è la visualizzazione predefinita** e il browser è il ripiego
 (`/panel.html` con meta refresh, tela 600x720). La voce **Avvia pannello (ciclo RTC)** è la prima del

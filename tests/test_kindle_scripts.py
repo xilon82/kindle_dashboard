@@ -128,10 +128,27 @@ def test_download_failure_waits_for_wifi_and_retries_before_backing_off() -> Non
     # Lo stato della radio deve stare nella stessa riga del fallimento: e' la sola diagnosi che
     # arriva via USB.
     assert 'log "panel: download fallito (wifi=$(wifi_state)' in template
-    assert 'wait_wifi 15 || log "panel: wifi non CONNECTED' in template
+    assert 'wait_wifi 20 || log "panel: wifi non CONNECTED' in template
     # Recupero: un secondo tentativo e, se serve, la radio riaccesa prima di contare il fallimento.
     assert 'log "panel: recuperato dopo' in template
     assert 'log "panel: download fallito anche dopo wifi_on' in template
+
+
+def test_lipc_calls_are_bounded_by_a_watchdog() -> None:
+    """`lipc-get-prop`/`lipc-set-prop` non hanno timeout: se il demone non risponde la chiamata resta
+    appesa e con lei il ciclo, che tiene il device sveglio senza disegnare ne' sospendere. Osservato il
+    2026-12-01: `wifi_on: richiesto, attesa CONNECTED...` alle 20:31 e come riga successiva lo stop
+    manuale delle 20:54 (23 minuti). Ogni chiamata passa da `lipc_get`/`lipc_set`, con lo stesso
+    watchdog di `fetch_url`.
+    """
+    template = TEMPLATE.read_text(encoding="utf-8")
+    assert "lipc_get() {" in template
+    assert "lipc_set() {" in template
+    assert template.count('kill -9 "$lipc_pid"') == 2
+    # Nessuna chiamata diretta ai binari: sarebbe di nuovo senza limite.
+    code = _code_lines()
+    assert "lipc-get-prop com." not in code
+    assert "lipc-set-prop com." not in code
 
 
 def test_cycle_falls_back_to_the_daily_cadence_and_backs_off() -> None:

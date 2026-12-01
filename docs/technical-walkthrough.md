@@ -737,7 +737,12 @@ Le tre lezioni sono finite nel codice, non solo nei documenti:
 - **un fallimento di rete subito dopo un risveglio è transitorio**: `update_panel` logga
   `wifi=$(wifi_state)` nella stessa riga, aspetta `CONNECTED` (`wait_wifi`), riprova e, se serve,
   riaccende la radio con `wifi_on` prima di contare il fallimento. Senza lo stato del Wi-Fi nel log,
-  «radio non pronta» e «server spento» si leggono allo stesso modo: `download fallito`.
+  «radio non pronta» e «server spento» si leggono allo stesso modo: `download fallito`;
+- **un comando che parla con i demoni del framework va messo sotto watchdog**: applicato il fix qui
+  sopra, alle 20:31 del 2026-12-01 il ciclo è rimasto appeso 23 minuti dentro `lipc-get-prop`, con il
+  device sveglio e venti righe di log in meno (la successiva era lo stop manuale). `lipc_get`/`lipc_set`
+  ora hanno lo stesso `sleep` + `kill -9` di `fetch_url`, e l'output va in `/tmp` perché `kill` su una
+  pipe non libera il processo.
 
 ---
 

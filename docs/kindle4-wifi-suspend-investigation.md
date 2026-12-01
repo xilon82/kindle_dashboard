@@ -209,6 +209,33 @@ fallimento, chiama `wait_wifi 15` (poll di `cmState` ogni 2 s), riprova il downl
 `wifi_on` e riprova ancora. Il contatore del ciclo e il backoff restano: cambia solo che un fallimento
 non viene più contato senza aver provato a recuperare la radio.
 
+**Seguito, stessa serata: il fix funziona, ma `lipc` appende il ciclo.** Con lo script aggiornato il
+recupero è scattato cinque volte in 45 minuti, anche partendo da `PENDING` e da `READY`:
+
+```
+19:51:22 panel: download fallito (wifi=CONNECTED, …)
+19:51:24 panel: recuperato dopo l'attesa del Wi-Fi (wifi=CONNECTED)
+19:57:16 panel: download fallito (wifi=PENDING, …)
+19:57:44 panel: recuperato dopo l'attesa del Wi-Fi (wifi=CONNECTED)
+20:24:52 panel: download fallito (wifi=READY, …)
+20:25:09 wifi_on: richiesto, attesa CONNECTED...
+20:25:13 wifi_on: CONNECTED (dopo 4 s)
+20:25:20 panel: recuperato dopo l'attesa del Wi-Fi (wifi=CONNECTED)
+20:31:01 panel: download fallito (wifi=READY, …)
+20:31:17 wifi_on: richiesto, attesa CONNECTED...
+20:54:21 loop: fermato (pid 10941)      <- 23 minuti di silenzio
+```
+
+Tra le 20:31:17 e le 20:54:21 non c'è **nessuna** riga: il processo era appeso dentro
+`lipc-get-prop com.lab126.wifid cmState`, che non ha timeout. Il costo non è solo il pannello fermo: il
+device resta **sveglio** (niente sospensione) e la batteria scende. E un ciclo appeso non si distingue da
+un ciclo morto guardando il log: manca tutto, non solo i download.
+
+Seconda correzione: `lipc_get` (watchdog 3 s) e `lipc_set` (10 s) avvolgono le chiamate con lo stesso
+`sleep` + `kill -9` di `fetch_url`, con l'output in `/tmp/lipc.out` (su una pipe `kill` non libera il
+processo); `wifi_state`, `wifi_off`, `wifi_on`, `keep_awake`, `allow_sleep` e `inventory` passano tutte
+da lì. L'attesa del Wi-Fi sale da 15 a **20 s**: `PENDING` → `CONNECTED` richiede 6-28 s secondo il log.
+
 ## Vincoli di sicurezza
 
 - **Nessun comando** che spegne Wi-Fi, sospende o riavvia senza tua approvazione esplicita.

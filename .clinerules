@@ -225,6 +225,16 @@ Errori realmente accaduti qui, da non ripetere:
     l'exit code del ciclo; e un fallimento di rete subito dopo un risveglio è transitorio (attesa +
     retry, poi `wifi_on`), non un server spento. Un `check` manuale da KUAL che riesce mentre il ciclo
     fallisce è la firma di questo caso.
+32. **Le chiamate `lipc-*` non hanno timeout: possono appendere il ciclo per sempre.** Il 2026-12-01,
+    dopo il primo giro di fix (attesa + retry del download), il log mostra `wifi_on: richiesto, attesa
+    CONNECTED...` alle 20:31 e come riga **successiva** lo stop manuale delle 20:54: 23 minuti in cui il
+    processo era appeso dentro `lipc-get-prop com.lab126.wifid cmState`, con il device **sveglio** (nessuna
+    sospensione, batteria che scende) e il pannello fermo. Un ciclo appeso non si distingue da un ciclo
+    morto tranne che per una cosa: nel log manca tutto, non solo i download. Morale: ogni comando che
+    parla con i demoni del framework passa da `lipc_get`/`lipc_set`, che hanno lo stesso watchdog di
+    `fetch_url` (`sleep` + `kill -9`, output su `/tmp/lipc.out` perché il `kill` su una pipe non
+    funziona); se compaiono `lipc_get: ... non ha risposto` nel log, il demone è il problema, non il
+    codice. E il file temporaneo del watchdog va in `/tmp` (tmpfs), non sulla partizione utente.
 
 ## §Workflow
 

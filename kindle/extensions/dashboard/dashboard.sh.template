@@ -74,6 +74,11 @@ EIPS="$(find_cmd eips /usr/bin/eips /usr/sbin/eips)"
 # Il fbink di KOReader e' compilato MINIMAL (senza supporto immagini) ma resta l'unico presente sul
 # device: cercarlo serve a documentare *quale* build si sta provando, non a usarlo.
 FBINK="$(find_cmd fbink /mnt/us/koreader/fbink /usr/bin/fbink)"
+# `lipc-*` parla con i demoni del framework: senza timeout una chiamata puo' restare appesa e con
+# lei tutto il ciclo (osservato il 2026-12-01: 23 minuti dentro `wifi_on`, device sveglio e pannello
+# fermo). Qui si cercano i binari, il limite lo mette `lipc_get`/`lipc_set`.
+LIPC_GET="$(find_cmd lipc-get-prop /usr/bin/lipc-get-prop)"
+LIPC_SET="$(find_cmd lipc-set-prop /usr/bin/lipc-set-prop)"
 
 # URL per il client nativo: `h` chiede la tela 600x800, quella del framebuffer, invece dei 600x720
 # pensati per il browser. Il timestamp evita di ridisegnare un file gia' visto.
@@ -146,6 +151,42 @@ fetch_url() {
     return "$fetch_rc"
 }
 
+# Le chiamate `lipc-*` non hanno un timeout: se il demone non risponde (wi-fi che si riassocia,
+# framework occupato) restano appese e bloccano il ciclo, che tiene il device sveglio senza disegnare
+# ne' sospendere. Il 2026-12-01 e' successo davvero: `wifi_on: richiesto, attesa CONNECTED...` alle
+# 20:31 e la riga successiva nel log e' lo stop manuale delle 20:54. Il watchdog costa quanto
+# `fetch_url`: si legge lo stato in un file, non in una pipe, cosi' il `kill` funziona.
+lipc_get() {
+    "$LIPC_GET" "$1" >/tmp/lipc.out 2>/dev/null &
+    lipc_pid=$!
+    ( sleep 3; kill -9 "$lipc_pid" 2>/dev/null ) &
+    lipc_watchdog=$!
+    wait "$lipc_pid"
+    lipc_rc=$?
+    kill "$lipc_watchdog" 2>/dev/null
+    if [ "$lipc_rc" -ne 0 ]; then
+        log "lipc_get: $1 non ha risposto (rc=$lipc_rc)"
+        return 1
+    fi
+    tr -d '\r\n' </tmp/lipc.out
+    return 0
+}
+
+lipc_set() {
+    "$LIPC_SET" "$1" "$2" >/tmp/lipc.out 2>&1 &
+    lipc_pid=$!
+    ( sleep 10; kill -9 "$lipc_pid" 2>/dev/null ) &
+    lipc_watchdog=$!
+    wait "$lipc_pid"
+    lipc_rc=$?
+    kill "$lipc_watchdog" 2>/dev/null
+    if [ "$lipc_rc" -ne 0 ]; then
+        log "lipc_set: $1=$2 non ha risposto (rc=$lipc_rc)"
+        return 1
+    fi
+    return 0
+}
+
 # Firma PNG senza dipendere dal `grep` sui file binari: BusyBox 1.37 (nel container) restituisce 1
 # su un PNG valido, BusyBox 1.7.2 (sul Kindle) lo accetta. Si confrontano i primi 4 byte, con un
 # ripiego sul testo "PNG" a partire dal secondo byte.
@@ -193,7 +234,7 @@ update_panel() {
         # Si aspetta che la radio torni a passare traffico, poi si riprova una volta. L'esito
         # dell'attesa finisce nel log: "wifi non CONNECTED" e "CONNECTED ma senza traffico" sono due
         # guasti diversi e senza questa riga sembrano lo stesso `download fallito`.
-        wait_wifi 15 || log "panel: wifi non CONNECTED dopo 15 s, riprovo comunque"
+        wait_wifi 20 || log "panel: wifi non CONNECTED dopo 20 s, riprovo comunque"
         if ! fetch_url "$(panel_url)" "$tmp"; then
             rm -f "$tmp"
             # Ultima strada: riaccende la radio (wirelessEnable 1) e attende CONNECTED.
@@ -263,13 +304,19 @@ check() {
 # Impedisce al Kindle di mostrare il salvascherino mentre il pannello e' aperto nel browser.
 # Si tocca solo una proprieta' di sistema: nessun disegno sul framebuffer, nessun framework fermato.
 keep_awake() {
-    out="$(lipc-set-prop com.lab126.powerd preventScreenSaver 1 2>&1)"
-    log "preventScreenSaver=1 -> ${out:-ok}"
+    if lipc_set com.lab126.powerd preventScreenSaver 1; then
+        log "preventScreenSaver=1 -> ok"
+    else
+        log "preventScreenSaver=1 -> fallito"
+    fi
 }
 
 allow_sleep() {
-    out="$(lipc-set-prop com.lab126.powerd preventScreenSaver 0 2>&1)"
-    log "preventScreenSaver=0 -> ${out:-ok}"
+    if lipc_set com.lab126.powerd preventScreenSaver 0; then
+        log "preventScreenSaver=0 -> ok"
+    else
+        log "preventScreenSaver=0 -> fallito"
+    fi
 }
 
 # Una riga per comando, con l'exit code: il log si legge via USB e un output multi-riga lo
@@ -327,8 +374,12 @@ inventory() {
     else
         log "fbink_version: fbink ASSENTE"
     fi
-    report wifi_state lipc-get-prop com.lab126.wifid cmState
-    report screen_saver lipc-get-prop com.lab126.powerd preventScreenSaver
+    # Anche l'inventario passa dagli helper con watchdog: una lettura appesa qui bloccherebbe la voce
+    # di menu diagnostica, che e' proprio quella che serve quando il resto non risponde.
+    wifi="$(wifi_state)"
+    log "wifi_state: ${wifi:-vuoto}"
+    saver="$(lipc_get com.lab126.powerd preventScreenSaver)"
+    log "screen_saver: ${saver:-vuoto}"
     # Stato dei due RTC in sola lettura. `rtc0` e' `mxc_rtc`, `rtc1` e' `pmic_rtc` ed e' l'unico con
     # `wakealarm`: la scrittura pero' non arma l'allarme (verificato: write_rc=0, rilettura vuota) e
     # `powerd` non espone nessuna proprieta' RTC (9 nomi testati, tutti rifiutati).
@@ -527,14 +578,15 @@ start_cycle() {
     echo $! >"$PID_FILE"
 }
 
-# Legge lo stato del Wi-Fi (CONNECTED, DISCONNECTED, etc.).
+# Legge lo stato del Wi-Fi (CONNECTED, DISCONNECTED, etc.). Passa da `lipc_get`: una lettura appesa
+# bloccherebbe `wait_wifi` e `wifi_on`, cioe' il percorso di recupero del ciclo.
 wifi_state() {
-    lipc-get-prop com.lab126.wifid cmState 2>/dev/null | tr -d '\r\n'
+    lipc_get com.lab126.wifid cmState
 }
 
 # Spegne la radio Wi-Fi.
 wifi_off() {
-    if ! lipc-set-prop com.lab126.cmd wirelessEnable 0 2>&1; then
+    if ! lipc_set com.lab126.cmd wirelessEnable 0; then
         log "wifi_off: fallito"
         return 1
     fi
@@ -544,7 +596,7 @@ wifi_off() {
 
 # Riaccende la radio Wi-Fi e aspetta CONNECTED (timeout 60 s).
 wifi_on() {
-    if ! lipc-set-prop com.lab126.cmd wirelessEnable 1 2>&1; then
+    if ! lipc_set com.lab126.cmd wirelessEnable 1; then
         log "wifi_on: fallito"
         return 1
     fi
