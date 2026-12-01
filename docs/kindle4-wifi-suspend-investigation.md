@@ -236,6 +236,34 @@ Seconda correzione: `lipc_get` (watchdog 3 s) e `lipc_set` (10 s) avvolgono le c
 processo); `wifi_state`, `wifi_off`, `wifi_on`, `keep_awake`, `allow_sleep` e `inventory` passano tutte
 da lì. L'attesa del Wi-Fi sale da 15 a **20 s**: `PENDING` → `CONNECTED` richiede 6-28 s secondo il log.
 
+**Terza puntata, sera: il watchdog non basta.** Con `lipc_get`/`lipc_set` in produzione il pannello si è
+fermato di nuovo, e stavolta il log mostra il meccanismo con precisione:
+
+```
+22:03:02 suspend_rtc: risvegliato, …
+22:03:05 panel: download fallito (wifi=, tengo l'ultimo panel.png)
+22:03:38 lipc_get: com.lab126.wifid non ha risposto (rc=1)     <- 8ª iterazione di wait_wifi
+… silenzio 11m40s …
+22:15:18 lipc_get: com.lab126.wifid non ha risposto (rc=1)     <- 9ª iterazione
+22:15:28 panel: wifi non CONNECTED dopo 20 s, riprovo comunque
+22:15:34 panel: scaricato panel.png (34003 byte)
+…
+22:21:07 panel: download fallito (wifi=, …)
+… silenzio 30m32s …
+22:52:05 loop: fermato (pid 16937)
+```
+
+`wait_wifi` conta secondi nominali (10 iterazioni × 2 s), quindi il processo è rimasto fermo **dentro una
+chiamata `lipc-get-prop`**, non a fine giro. E `rc=1` invece di `137` dice che `kill -9` non l'ha ucciso:
+in **D state** (uninterruptible sleep) un processo non muore finché il kernel non lo sblocca.
+
+Terza correzione, quella strutturale: **LIPC esce dal percorso del ciclo**. `cmState` resta diagnostica
+(menu, inventario), non un gate da cui dipende l'aggiornamento. `update_panel` ora fa tre tentativi con
+attese crescenti (`for attempt in 0 5 15`, tetto ~65 s) e scrive nel log lo stato della radio letto dal
+kernel (`wifi_note()`: `/sys/class/net/*/operstate` e `carrier`); `wait_wifi` è sparita e `wifi_on` non
+viene più chiamata dal recupero automatico. `inventory` registra `ps`, `operstate`,
+`/proc/net/wireless` e `ip link`, così alla prossima occorrenza si vede se il processo è davvero in D.
+
 ## Vincoli di sicurezza
 
 - **Nessun comando** che spegne Wi-Fi, sospende o riavvia senza tua approvazione esplicita.

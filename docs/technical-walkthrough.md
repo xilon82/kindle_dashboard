@@ -742,7 +742,12 @@ Le tre lezioni sono finite nel codice, non solo nei documenti:
   sopra, alle 20:31 del 2026-12-01 il ciclo è rimasto appeso 23 minuti dentro `lipc-get-prop`, con il
   device sveglio e venti righe di log in meno (la successiva era lo stop manuale). `lipc_get`/`lipc_set`
   ora hanno lo stesso `sleep` + `kill -9` di `fetch_url`, e l'output va in `/tmp` perché `kill` su una
-  pipe non libera il processo.
+  pipe non libera il processo;
+- **ma il watchdog non basta, e LIPC non sta nel percorso del ciclo**: la sera stessa due buchi
+  (11m40s e 30m32s) nel mezzo di `wait_wifi`, con `rc=1` e non `137` — in **D state** un processo non
+  muore con `kill -9`. `cmState` è quindi solo diagnostica: `update_panel` riprova con attese crescenti
+  (`for attempt in 0 5 15`, tetto ~65 s), lo stato della radio nel log arriva da sysfs
+  (`wifi_note()`), e `wifi_on` resta una voce di menu.
 
 ---
 

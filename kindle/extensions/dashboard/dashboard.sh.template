@@ -202,60 +202,53 @@ is_png() {
     grep -q PNG "$1"
 }
 
-# Dopo `echo mem` la radio non e' subito in grado di passare traffico e il `wget` del K4 non riprova:
-# fallisce in meno di un secondo. Misurato il 2026-12-01 nel log del device: i download riusciti
-# partivano 6-7 s dopo il risveglio, quelli falliti in 0-3 s. Senza questa attesa ogni giro contava un
-# fallimento e risospendeva il device prima che il Wi-Fi fosse tornato (31 giri a vuoto di fila).
-wait_wifi() {
-    limit=${1:-15}
-    waited=0
-    while [ "$waited" -lt "$limit" ]; do
-        if [ "$(wifi_state)" = "CONNECTED" ]; then
-            [ "$waited" -gt 0 ] && log "panel: wifi CONNECTED dopo $waited s"
-            return 0
-        fi
-        sleep 2
-        waited=$((waited + 2))
+# Stato della radio letto dal KERNEL, non da `wifid`: `lipc-get-prop` puo' restare in D state per
+# minuti quando la radio e' in transizione e `kill -9` non lo libera (buchi di 12 e 30 minuti nel log
+# del 2026-12-01, sempre nel mezzo di `wait_wifi`). Serve solo al log, mai come condizione per
+# proseguire: il test che conta e' il download, non cio' che dichiara il demone.
+wifi_note() {
+    note=""
+    for iface in /sys/class/net/*; do
+        name="${iface##*/}"
+        case "$name" in
+            lo) continue ;;
+        esac
+        state="$(cat "$iface/operstate" 2>/dev/null)"
+        carrier="$(cat "$iface/carrier" 2>/dev/null)"
+        note="$note $name=${state:-?}/${carrier:-?}"
     done
-    return 1
+    printf '%s' "${note:-nessuna-interfaccia}"
 }
 
 # Il pannello si scarica in un file temporaneo e sostituisce quello buono solo se è davvero un PNG:
 # un errore HTML o un file troncato non devono cancellare l'ultima immagine valida.
-# Se il download fallisce non si risospende subito: si guarda lo stato della radio, si aspetta il
-# Wi-Fi e si riprova, poi si riaccende la radio. `download fallito` da solo non distingue un Wi-Fi
-# caduto da un server spento, e il log letto via USB e' l'unica diagnosi che resta.
+# Se il download fallisce si riprova con attese crescenti, SENZA chiamare i demoni del framework:
+# dopo `echo mem` la radio impiega qualche secondo a passare traffico e il `wget` del K4 non riprova,
+# ma il recupero non deve superare ~65 s per giro, altrimenti e' il rimedio a tenere fermo il pannello.
+# Niente `wifi_on` qui: riaccendere la radio resta una scelta esplicita dal menu KUAL.
 update_panel() {
     tmp="$WORK_DIR/panel.new"
-    rm -f "$tmp"
-    if ! fetch_url "$(panel_url)" "$tmp"; then
-        log "panel: download fallito (wifi=$(wifi_state), tengo l'ultimo panel.png)"
+    for attempt in 0 5 15; do
+        if [ "$attempt" -gt 0 ]; then
+            log "panel: riprovo tra $attempt s"
+            sleep "$attempt"
+        fi
         rm -f "$tmp"
-        # Si aspetta che la radio torni a passare traffico, poi si riprova una volta. L'esito
-        # dell'attesa finisce nel log: "wifi non CONNECTED" e "CONNECTED ma senza traffico" sono due
-        # guasti diversi e senza questa riga sembrano lo stesso `download fallito`.
-        wait_wifi 20 || log "panel: wifi non CONNECTED dopo 20 s, riprovo comunque"
-        if ! fetch_url "$(panel_url)" "$tmp"; then
-            rm -f "$tmp"
-            # Ultima strada: riaccende la radio (wirelessEnable 1) e attende CONNECTED.
-            wifi_on
-            if ! fetch_url "$(panel_url)" "$tmp"; then
+        if fetch_url "$(panel_url)" "$tmp"; then
+            size=$(wc -c <"$tmp")
+            if [ "$size" -lt 1000 ] || ! is_png "$tmp"; then
                 rm -f "$tmp"
-                log "panel: download fallito anche dopo wifi_on (wifi=$(wifi_state))"
+                log "panel: download non PNG ($size byte, tengo l'ultimo panel.png)"
                 return 1
             fi
+            mv "$tmp" "$WORK_DIR/panel.png"
+            log "panel: scaricato panel.png ($size byte)"
+            [ "$attempt" -gt 0 ] && log "panel: recuperato dopo $attempt s di attesa"
+            return 0
         fi
-        log "panel: recuperato dopo l'attesa del Wi-Fi (wifi=$(wifi_state))"
-    fi
-    size=$(wc -c <"$tmp")
-    if [ "$size" -lt 1000 ] || ! is_png "$tmp"; then
-        rm -f "$tmp"
-        log "panel: download non PNG ($size byte, tengo l'ultimo panel.png)"
-        return 1
-    fi
-    mv "$tmp" "$WORK_DIR/panel.png"
-    log "panel: scaricato panel.png ($size byte)"
-    return 0
+        log "panel: download fallito (wifi=$(wifi_note), tengo l'ultimo panel.png)"
+    done
+    return 1
 }
 
 # Secondi al prossimo aggiornamento, decisi dal server (`/next`): la cadenza giorno/notte resta in
@@ -362,6 +355,13 @@ inventory() {
     report rtc ls -l /sys/class/rtc
     report power_state cat /sys/power/state
     report processi sh -c "ps | grep -e powerd -e wifid -e framework -e cvm"
+    # Prova per il blocco del 2026-12-01: se qui `lipc-get-prop` compare in stato D, e' il driver a
+    # tenere fermo il ciclo e nessun `kill -9` lo libera. Le letture di rete sono dal kernel, non da
+    # LIPC, perche' e' proprio LIPC che in quel momento non risponde.
+    report processi_lipc sh -c "ps | grep -e lipc -e dashboard.sh"
+    report net_operstate sh -c 'for i in /sys/class/net/*; do printf "%s=" "$i"; cat "$i/operstate" 2>/dev/null; done'
+    report wireless cat /proc/net/wireless
+    report ip_link ip link
     if [ -n "$EIPS" ]; then
         report eips_info "$EIPS" -i
         # `eips` senza argomenti stampa l'uso di *questa* versione: serve a non inventare opzioni.

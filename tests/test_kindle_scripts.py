@@ -117,21 +117,37 @@ def test_the_native_cycle_is_the_first_menu_entry() -> None:
     assert min(items, key=lambda item: item["priority"])["params"] == "cycle"
 
 
-def test_download_failure_waits_for_wifi_and_retries_before_backing_off() -> None:
-    """Il 2026-12-01 il ciclo si e' svegliato 31 volte di fila senza scaricare nulla: dopo il resume
-    la radio non era ancora pronta, `wget` falliva in meno di un secondo e ogni giro contava un
-    fallimento, risospendendo il device prima che il Wi-Fi fosse tornato. Nel log c'era solo
-    `download fallito`, quindi la causa e' restata invisibile per due ore e mezza.
+def _function_body(template: str, name: str) -> str:
+    """Corpo di una funzione del template: le asserzioni sul ciclo non devono guardare altrove."""
+    start = template.index(f"{name}() {{")
+    end = template.index("\n}\n", start)
+    return template[start:end]
+
+
+def test_download_failure_retries_without_calling_framework_daemons() -> None:
+    """Il 2026-12-01, dopo il primo fix, il ciclo e' rimasto fermo 12 e 30 minuti dentro
+    `lipc-get-prop`: con la radio in transizione la chiamata resta in D state e `kill -9` non la
+    libera, quindi nemmeno il watchdog basta. Il recupero deve basarsi solo su attese e nuovi
+    tentativi di download, e lo stato della radio nel log deve venire dal kernel.
     """
     template = TEMPLATE.read_text(encoding="utf-8")
-    assert "wait_wifi() {" in template
-    # Lo stato della radio deve stare nella stessa riga del fallimento: e' la sola diagnosi che
-    # arriva via USB.
-    assert 'log "panel: download fallito (wifi=$(wifi_state)' in template
-    assert 'wait_wifi 20 || log "panel: wifi non CONNECTED' in template
-    # Recupero: un secondo tentativo e, se serve, la radio riaccesa prima di contare il fallimento.
-    assert 'log "panel: recuperato dopo' in template
-    assert 'log "panel: download fallito anche dopo wifi_on' in template
+    body = _function_body(template, "update_panel")
+    for forbidden in (
+        "wifi_state",
+        "wait_wifi",
+        "wifi_on",
+        "lipc_get",
+        "lipc_set",
+        "lipc-get-prop",
+        "lipc-set-prop",
+    ):
+        assert forbidden not in body, f"il ciclo non deve dipendere da {forbidden}"
+    # `wait_wifi` interrogava wifid a ogni giro: e' il motivo dei blocchi, non deve tornare.
+    assert "wait_wifi() {" not in template
+    assert "wifi_note() {" in template
+    assert "wifi=$(wifi_note)" in body
+    assert "for attempt in 0 5 15" in body
+    assert 'log "panel: recuperato dopo' in body
 
 
 def test_lipc_calls_are_bounded_by_a_watchdog() -> None:

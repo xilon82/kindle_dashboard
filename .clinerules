@@ -235,6 +235,15 @@ Errori realmente accaduti qui, da non ripetere:
     `fetch_url` (`sleep` + `kill -9`, output su `/tmp/lipc.out` perché il `kill` su una pipe non
     funziona); se compaiono `lipc_get: ... non ha risposto` nel log, il demone è il problema, non il
     codice. E il file temporaneo del watchdog va in `/tmp` (tmpfs), non sulla partizione utente.
+33. **`cmState` è diagnostica, non un gate: il watchdog non basta contro un blocco in D state.** La sera
+    dello stesso 2026-12-01, con `lipc_get`/`lipc_set` già in produzione, il ciclo si è fermato due volte
+    nel mezzo di `wait_wifi`: buchi di **11m40s** e **30m32s** fra una chiamata `lipc-get-prop` e la
+    successiva, con `rc=1` e **non** `137` (segno che `kill -9` non ha liberato il processo, perché in D
+    state non si uccide). Morale: **LIPC non sta nel percorso del ciclo**. Il recupero del download usa
+    solo attese + nuovi tentativi (`for attempt in 0 5 15`, tetto ~65 s per giro) e lo stato della radio
+    nel log viene dal kernel (`/sys/class/net/*/operstate`, `/proc/net/wireless`), non da `wifid`;
+    `wifi_on` resta una voce di menu, non un rimedio automatico. Per provarlo sul device: `inventory`
+    ora registra `ps` (stato D/S), `operstate`, `/proc/net/wireless` e `ip link`.
 
 ## §Workflow
 

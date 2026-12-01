@@ -274,7 +274,13 @@ Confermato su un Kindle 4 (`Linux kindle 2.6.31-rt11-lab126`, FBInk lo identific
   `wifi=READY`) ma ha scoperto il difetto successivo: alle 20:31 `wifi_on` è rimasto appeso **23 minuti**
   dentro `lipc-get-prop` (nessun timeout), con il device sveglio e nessuna riga nel log fino allo stop
   manuale. Ora ogni chiamata `lipc` passa da `lipc_get`/`lipc_set` con watchdog (3 s in lettura, 10 s in
-  scrittura) e l'attesa del Wi-Fi è di 20 s.
+  scrittura) e l'attesa del Wi-Fi è di 20 s. La sera stessa, però, il ciclo si è fermato di nuovo due
+  volte **dentro `wait_wifi`**: buchi di 11m40s e 30m32s fra una `lipc-get-prop` e la successiva, con
+  `rc=1` e non `137`. `kill -9` non libera un processo in **D state**, quindi il watchdog non basta: LIPC
+  è uscita dal percorso del ciclo. Ora `update_panel` riprova solo con attese crescenti
+  (`for attempt in 0 5 15`, tetto ~65 s per giro), lo stato della radio nel log viene da
+  `wifi_note()` (sysfs: `operstate`/`carrier`), e `wifi_on` resta una voce di menu. `inventory` registra
+  anche `ps`, `operstate`, `/proc/net/wireless` e `ip link` per confermare il D state sul device.
 
 Conseguenza di progetto: **il ciclo nativo è la visualizzazione predefinita** e il browser è il ripiego
 (`/panel.html` con meta refresh, tela 600x720). La voce **Avvia pannello (ciclo RTC)** è la prima del
