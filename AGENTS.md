@@ -259,6 +259,18 @@ Confermato su un Kindle 4 (`Linux kindle 2.6.31-rt11-lab126`, FBInk lo identific
   `sospensione 30 s` perché `HOST=` puntava al PC di sviluppo invece che al server (e anche `/next`
   taceva): hanno provato la sospensione, non il pannello. Da lì il conteggio dei fallimenti nel ciclo e
   il backoff fino a 1800 s.
+- **trentuno risvegli di fila senza un download** (2026-12-01): il ciclo girava, sospendeva e si
+  risvegliava con uptime continuo, ma dalle 15:54 alle 18:26 (ora del PC) ogni giro registrava
+  `download fallito` — **31 di fila**, backoff fino a 1800 s e immagine ferma alle 14:53. Non era il
+  server (`/health` e `/panel.png` rispondevano da un altro PC proprio mentre il device falliva) né
+  `HOST=` (corretto: `192.168.1.187`). La differenza era nel **tempo**: i download riusciti arrivavano
+  6-7 s dopo il risveglio, quelli falliti in 0-3 s. Dopo `echo mem` la radio non è ancora in grado di
+  passare traffico e il `wget` del K4 non riprova, quindi il ciclo contava un fallimento e risospendeva
+  prima che il Wi-Fi fosse tornato. Ora `update_panel` logga `wifi=$(wifi_state)` nella riga del
+  fallimento, aspetta `CONNECTED` (`wait_wifi 15`), riprova e — se serve — chiama `wifi_on` e riprova
+  ancora: il fallimento si conta solo se anche il recupero fallisce. Il `check` manuale delle 19:29 è
+  riuscito (35.9 KB) ed è la prova che device e rete erano sani: un `check` che passa mentre il ciclo
+  fallisce è la firma di questo caso.
 
 Conseguenza di progetto: **il ciclo nativo è la visualizzazione predefinita** e il browser è il ripiego
 (`/panel.html` con meta refresh, tela 600x720). La voce **Avvia pannello (ciclo RTC)** è la prima del

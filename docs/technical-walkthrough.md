@@ -719,15 +719,25 @@ Il ciclo è la parte che sembrava a posto e non lo era. Cronologia delle prove:
 3. `cycle 20` (2026-11-24/25): arrivano a «raggiunto il limite di 20 giri» con **venti `download
    fallito`** e sospensioni da 30 s, perché il server all'indirizzo scritto in `HOST=` non rispondeva
    (Docker Desktop spento, nessun `serve` in ascolto). La sospensione era provata; il pannello no.
+4. `cycle` (2026-12-01): sospensioni e risvegli perfetti per ore, uptime continuo, `HOST=` giusto e
+   server raggiungibile — e **31 `download fallito` di fila** con l'immagine ferma alle 14:53. La
+   differenza era nel tempo: i download riusciti arrivavano 6-7 s dopo il risveglio, i falliti in 0-3 s.
+   Dopo `echo mem` la radio non è ancora in grado di passare traffico e il `wget` del K4 non riprova,
+   quindi il ciclo contava un fallimento e risospendeva prima che il Wi-Fi fosse tornato. Un `check`
+   manuale da KUAL, con il device sveglio da minuti, è riuscito al primo colpo.
 
-Le due lezioni sono finite nel codice, non solo nei documenti:
+Le tre lezioni sono finite nel codice, non solo nei documenti:
 
 - **l'indirizzo del device è configurazione** (`[server] device_host`) e il deploy lo prova prima di
   scrivere, con `http://<host>:<porta>/health`. Un deploy "riuscito" verso un server spento produce un
   device che non aggiorna nulla e non lo dice;
 - **il ciclo conta i fallimenti**: dopo tre, l'attesa raddoppia (300 → 600 → 1200 → 1800 s) invece di
   svegliare il device ogni 90 s per ore. Quando `/next` tace il ripiego è `[panel] refresh_seconds`
-  (90 s), non i 30 s del ciclo senza sospensione.
+  (90 s), non i 30 s del ciclo senza sospensione;
+- **un fallimento di rete subito dopo un risveglio è transitorio**: `update_panel` logga
+  `wifi=$(wifi_state)` nella stessa riga, aspetta `CONNECTED` (`wait_wifi`), riprova e, se serve,
+  riaccende la radio con `wifi_on` prima di contare il fallimento. Senza lo stato del Wi-Fi nel log,
+  «radio non pronta» e «server spento» si leggono allo stesso modo: `download fallito`.
 
 ---
 

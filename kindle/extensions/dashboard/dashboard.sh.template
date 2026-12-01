@@ -161,14 +161,50 @@ is_png() {
     grep -q PNG "$1"
 }
 
+# Dopo `echo mem` la radio non e' subito in grado di passare traffico e il `wget` del K4 non riprova:
+# fallisce in meno di un secondo. Misurato il 2026-12-01 nel log del device: i download riusciti
+# partivano 6-7 s dopo il risveglio, quelli falliti in 0-3 s. Senza questa attesa ogni giro contava un
+# fallimento e risospendeva il device prima che il Wi-Fi fosse tornato (31 giri a vuoto di fila).
+wait_wifi() {
+    limit=${1:-15}
+    waited=0
+    while [ "$waited" -lt "$limit" ]; do
+        if [ "$(wifi_state)" = "CONNECTED" ]; then
+            [ "$waited" -gt 0 ] && log "panel: wifi CONNECTED dopo $waited s"
+            return 0
+        fi
+        sleep 2
+        waited=$((waited + 2))
+    done
+    return 1
+}
+
 # Il pannello si scarica in un file temporaneo e sostituisce quello buono solo se è davvero un PNG:
 # un errore HTML o un file troncato non devono cancellare l'ultima immagine valida.
+# Se il download fallisce non si risospende subito: si guarda lo stato della radio, si aspetta il
+# Wi-Fi e si riprova, poi si riaccende la radio. `download fallito` da solo non distingue un Wi-Fi
+# caduto da un server spento, e il log letto via USB e' l'unica diagnosi che resta.
 update_panel() {
     tmp="$WORK_DIR/panel.new"
+    rm -f "$tmp"
     if ! fetch_url "$(panel_url)" "$tmp"; then
+        log "panel: download fallito (wifi=$(wifi_state), tengo l'ultimo panel.png)"
         rm -f "$tmp"
-        log "panel: download fallito (tengo l'ultimo panel.png)"
-        return 1
+        # Si aspetta che la radio torni a passare traffico, poi si riprova una volta. L'esito
+        # dell'attesa finisce nel log: "wifi non CONNECTED" e "CONNECTED ma senza traffico" sono due
+        # guasti diversi e senza questa riga sembrano lo stesso `download fallito`.
+        wait_wifi 15 || log "panel: wifi non CONNECTED dopo 15 s, riprovo comunque"
+        if ! fetch_url "$(panel_url)" "$tmp"; then
+            rm -f "$tmp"
+            # Ultima strada: riaccende la radio (wirelessEnable 1) e attende CONNECTED.
+            wifi_on
+            if ! fetch_url "$(panel_url)" "$tmp"; then
+                rm -f "$tmp"
+                log "panel: download fallito anche dopo wifi_on (wifi=$(wifi_state))"
+                return 1
+            fi
+        fi
+        log "panel: recuperato dopo l'attesa del Wi-Fi (wifi=$(wifi_state))"
     fi
     size=$(wc -c <"$tmp")
     if [ "$size" -lt 1000 ] || ! is_png "$tmp"; then

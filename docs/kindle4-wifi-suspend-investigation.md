@@ -177,6 +177,38 @@ log di `update_panel` è passato da `loop:` a `panel:` (le righe storiche citate
 del log originale). `deploy.ps1` ora prova `http://<host>:<porta>/health` prima di scrivere, e
 `[server] device_host` fissa l'indirizzo invece di lasciarlo al DHCP.
 
+### Il 2026-12-01: 31 risvegli di fila senza un download (radio non ancora pronta)
+
+Il caso opposto a quello dell'indirizzo sbagliato, e più insidioso perché tutto *sembrava* funzionare:
+
+```
+2026-12-01T16:53:26 suspend_rtc: risvegliato, uptime=1028.34 …
+2026-12-01T16:53:33 panel: scaricato panel.png (34201 byte)            <- ultimo successo
+2026-12-01T16:55:20 suspend_rtc: risvegliato, uptime=1053.01 …
+2026-12-01T16:55:20 panel: download fallito (tengo l'ultimo panel.png)  <- 0 s dopo il risveglio
+…
+2026-12-01T19:25:19 loop: fermato (pid 3825)                           <- 31 fallimenti dopo, a mano
+```
+
+Fatti:
+
+- sospensioni e risvegli **perfetti** (uptime continuo, 89-90 s), nessun riavvio;
+- il server rispondeva: `/health`, `/next` e `/panel.png` verificati da un altro PC **mentre** il device
+  falliva, e `HOST=` puntava all'indirizzo giusto;
+- i download **riusciti** arrivavano 6-7 s dopo il risveglio, quelli **falliti** in 0-3 s;
+- alle 19:29, con il device sveglio da minuti, un `check` manuale da KUAL è riuscito (35.9 KB) e
+  `cmState` era `CONNECTED`.
+
+Diagnosi: dopo `echo mem` la radio impiega qualche secondo a tornare in grado di passare traffico, e il
+`wget` di BusyBox 1.7.2 non riprova: fallisce subito. Il ciclo registrava il fallimento e risospendeva,
+quindi non dava mai alla radio il tempo di riassociarsi — una cascata che il backoff rendeva più lunga,
+non più corta.
+
+Correzione (in `dashboard.sh.template`): `update_panel` scrive `wifi=$(wifi_state)` nella riga del
+fallimento, chiama `wait_wifi 15` (poll di `cmState` ogni 2 s), riprova il download e, se serve, chiama
+`wifi_on` e riprova ancora. Il contatore del ciclo e il backoff restano: cambia solo che un fallimento
+non viene più contato senza aver provato a recuperare la radio.
+
 ## Vincoli di sicurezza
 
 - **Nessun comando** che spegne Wi-Fi, sospende o riavvia senza tua approvazione esplicita.

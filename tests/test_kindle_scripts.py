@@ -117,6 +117,23 @@ def test_the_native_cycle_is_the_first_menu_entry() -> None:
     assert min(items, key=lambda item: item["priority"])["params"] == "cycle"
 
 
+def test_download_failure_waits_for_wifi_and_retries_before_backing_off() -> None:
+    """Il 2026-12-01 il ciclo si e' svegliato 31 volte di fila senza scaricare nulla: dopo il resume
+    la radio non era ancora pronta, `wget` falliva in meno di un secondo e ogni giro contava un
+    fallimento, risospendendo il device prima che il Wi-Fi fosse tornato. Nel log c'era solo
+    `download fallito`, quindi la causa e' restata invisibile per due ore e mezza.
+    """
+    template = TEMPLATE.read_text(encoding="utf-8")
+    assert "wait_wifi() {" in template
+    # Lo stato della radio deve stare nella stessa riga del fallimento: e' la sola diagnosi che
+    # arriva via USB.
+    assert 'log "panel: download fallito (wifi=$(wifi_state)' in template
+    assert 'wait_wifi 15 || log "panel: wifi non CONNECTED' in template
+    # Recupero: un secondo tentativo e, se serve, la radio riaccesa prima di contare il fallimento.
+    assert 'log "panel: recuperato dopo' in template
+    assert 'log "panel: download fallito anche dopo wifi_on' in template
+
+
 def test_cycle_falls_back_to_the_daily_cadence_and_backs_off() -> None:
     """Con il server spento il ciclo non deve svegliare il device ogni 30 s per ore: usa la cadenza
     di `[panel] refresh_seconds` e poi attese crescenti con un tetto. `sh` non si esegue nei test,

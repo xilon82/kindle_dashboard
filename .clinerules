@@ -214,6 +214,17 @@ Errori realmente accaduti qui, da non ripetere:
     problema di graffe. Negli script PowerShell: solo `-` e apostrofi dritti; se il parser accusa una
     riga innocente, cercare i caratteri non-ASCII **prima** di sospettare le graffe. Corollario:
     `"$name:"` va scritto `"${name}:"`, altrimenti è letto come variabile con drive (`$name:`).
+31. **`download fallito` senza `cmState` non è una diagnosi, e dopo il resume la radio può non essere
+    pronta.** Il 2026-12-01 il ciclo si è svegliato **31 volte di fila** senza scaricare nulla (2h30 con
+    l'immagine ferma alle 14:53), con sospensioni e risvegli perfetti e uptime continuo: il server
+    rispondeva (verificato da un altro PC mentre il device falliva) e `HOST=` era corretto. La differenza
+    era nel **tempo**: i download riusciti arrivavano 6-7 s dopo il risveglio, quelli falliti in 0-3 s. Il
+    `wget` del K4 non riprova e dopo `echo mem` la radio non è ancora in grado di passare traffico, quindi
+    ogni giro contava un fallimento e risospendeva il device prima che il Wi-Fi fosse tornato. Morale:
+    davanti a un pannello fermo si contano i download riusciti e si guarda lo **stato del Wi-Fi**, non
+    l'exit code del ciclo; e un fallimento di rete subito dopo un risveglio è transitorio (attesa +
+    retry, poi `wifi_on`), non un server spento. Un `check` manuale da KUAL che riesce mentre il ciclo
+    fallisce è la firma di questo caso.
 
 ## §Workflow
 
