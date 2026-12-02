@@ -231,10 +231,11 @@ Errori realmente accaduti qui, da non ripetere:
     processo era appeso dentro `lipc-get-prop com.lab126.wifid cmState`, con il device **sveglio** (nessuna
     sospensione, batteria che scende) e il pannello fermo. Un ciclo appeso non si distingue da un ciclo
     morto tranne che per una cosa: nel log manca tutto, non solo i download. Morale: ogni comando che
-    parla con i demoni del framework passa da `lipc_get`/`lipc_set`, che hanno lo stesso watchdog di
-    `fetch_url` (`sleep` + `kill -9`, output su `/tmp/lipc.out` perché il `kill` su una pipe non
-    funziona); se compaiono `lipc_get: ... non ha risposto` nel log, il demone è il problema, non il
-    codice. E il file temporaneo del watchdog va in `/tmp` (tmpfs), non sulla partizione utente.
+    parla con i demoni del framework passa da `lipc_get`/`lipc_set`, con l'output su `/tmp/lipc.out`
+    (il `kill` su una pipe non funziona); se compaiono `lipc_get: ... non ha risposto` nel log, il
+    demone è il problema, non il codice. Ma il watchdog `sleep` + `kill -9` **non è la difesa giusta**:
+    vedi la regola 34, che l'ha sostituito con la sentinella. E i file temporanei vanno in `/tmp`
+    (tmpfs), non sulla partizione utente.
 33. **`cmState` è diagnostica, non un gate: il watchdog non basta contro un blocco in D state.** La sera
     dello stesso 2026-12-01, con `lipc_get`/`lipc_set` già in produzione, il ciclo si è fermato due volte
     nel mezzo di `wait_wifi`: buchi di **11m40s** e **30m32s** fra una chiamata `lipc-get-prop` e la
@@ -244,6 +245,36 @@ Errori realmente accaduti qui, da non ripetere:
     nel log viene dal kernel (`/sys/class/net/*/operstate`, `/proc/net/wireless`), non da `wifid`;
     `wifi_on` resta una voce di menu, non un rimedio automatico. Per provarlo sul device: `inventory`
     ora registra `ps` (stato D/S), `operstate`, `/proc/net/wireless` e `ip link`.
+34. **Nessun `wait` su un comando che tocca rete, framebuffer o LIPC: serve una sentinella, non un
+    `kill -9`.** Un processo in **D state** (uninterruptible sleep) non muore finché il kernel non lo
+    sblocca, quindi un `wait` sul figlio blocca anche il padre. Il 2026-12-01 il ciclo si è fermato
+    **34m46s** e **18m42s** fra `cycle: aggiornato` e `cycle: sospensione`, cioè dentro `next_seconds`
+    → `fetch_url`: il watchdog a 15 s non ha avuto alcun effetto. La difesa che funziona è il figlio che
+    scrive una sentinella (`"$2.done"` per il fetch, `/tmp/draw.done` per il disegno) e il padre che fa
+    polling con un tetto: scaduto il tempo si prosegue, e il figlio orfano esce da solo quando il kernel
+    lo sblocca. Vale per `wget` (`fetch_url`) e per `eips` (`draw_panel`), che erano entrambi senza
+    tetto. Corollario: un orfano può restare appeso a lungo, quindi i file di lavoro vanno resi
+    per-tentativo (`panel.new.$attempt`) perché non si sovrascrivano.
+
+35. **La sospensione e' l'unica operazione che puo' non tornare: si arma solo in stato noto, e si misura.**
+    Il 2026-12-01 alle 09:00 e il 2026-12-02 alle 08:15 l'ultima riga del log e' `suspend_rtc: sospensione...`
+    **senza** `risvegliato`: il device e' restato giu' 6h51m e 15h (pannello congelato) e si e' ripreso solo
+    con un riavvio, perche' nessuna voce di avvio automatico rilancia il ciclo. Le due morti avevano un giro
+    precedente non sano (tre `download fallito` di fila; una sospensione abortita), e **26 sospensioni su 26**
+    armate con `wlan0=down/0` sono rientrate dopo 10 s invece che dopo 90: con la radio che ricarica il
+    firmware (`firmware mmc0:0001:1: parent ... should not be sleeping`) il resume e' fragile. Quindi:
+    `suspend_preflight()` e' l'unica porta d'ingresso alla sospensione e guarda `last_update_rc`,
+    `last_suspend_aborted` e il link letto da sysfs (`link_up`/`wait_link`, mai LIPC); se la condizione non
+    c'e' si usa `sleep`. `suspend_rtc` logga **durata reale contro richiesta** (`risvegliato dopo Ns
+    (richiesti Ms)`) e `sospensione abortita`, e `echo mem` scrive l'errore in `/tmp/suspend.err`, perche'
+    `2>&1` su uno stdout non catturato non lascia traccia e "rifiutata" resterebbe indistinguibile da
+    "appesa". Corollari: (a) un giro senza download **non** e' `aggiornato` (`update_panel` restituisce 0
+    fresco / 1 server / 2 radio, e solo l'1 alimenta `fails`: contare la radio giu' faceva scattare il
+    backoff); (b) il backoff **estende**, non sostituisce, la cadenza (di notte 3600 s diventavano 300, con
+    sette sospensioni in 36 minuti); (c) all'avvio il ciclo registra l'ultima riga del log precedente e
+    `dmesg` filtrato su wdog/mmc0/suspend/resume, cosi' la morte successiva porta con se' la causa. I cicli
+    si provano **con il caricatore e la USB staccata**: il 2026-12-02 un `DONT_HALT_ON_REPAIR` creato 4 s
+    prima della sospensione fatale dice che un evento USB/framework c'era.
 
 ## §Workflow
 

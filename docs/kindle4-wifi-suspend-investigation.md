@@ -264,6 +264,65 @@ kernel (`wifi_note()`: `/sys/class/net/*/operstate` e `carrier`); `wait_wifi` è
 viene più chiamata dal recupero automatico. `inventory` registra `ps`, `operstate`,
 `/proc/net/wireless` e `ip link`, così alla prossima occorrenza si vede se il processo è davvero in D.
 
+**Quarta puntata: il buco rimasto era `wget`, non `lipc`.** Con LIPC fuori dal ciclo l'aggiornamento non
+si è più fermato, ma restavano due buchi anomali, entrambi fra `cycle: aggiornato` e
+`cycle: sospensione` — dove il codice fa una cosa sola, `next_seconds` → `fetch_url`:
+
+```
+23:55:48 cycle: aggiornato (giro 27)
+… silenzio 18m42s …
+00:14:30 cycle: sospensione 90 s
+```
+
+Firma identica a quella di LIPC: `wget` in **D state** (I/O di rete bloccato mentre l'interfaccia cade),
+`wait` del padre che non ritorna e watchdog `kill -9` inerte. E le righe di stato confermano che in quei
+momenti il kernel vede `wlan0=down/0`: la radio è davvero giù.
+
+Correzioni: (a) `fetch_url` e `draw_panel` non fanno più `wait` sul figlio — il figlio scrive una
+sentinella e il padre fa polling con un tetto (15 s per il download, 20 s per il disegno); (b)
+`update_panel` salta il fetch quando il kernel dichiara `down/0` e usa un file di lavoro per tentativo;
+(c) il ciclo campiona la batteria **ogni 10 minuti** con livello e stato di carica, che è il dato per
+chiudere C9 senza aprire `inventory`.
+
+**Quinta puntata: il blocco rimasto è la sospensione, e il "caso" era una correlazione perfetta.** Con le
+sentinelle al posto di `wait` e con LIPC fuori dal ciclo i buchi sono finiti (218 sospensioni classificate:
+184 con la durata richiesta, **zero più lunghe**), ma il ciclo muore lo stesso, due volte in due giorni:
+
+```
+2026-12-01T09:00:21 suspend_rtc: base=31609 wakealarm=31909 (tra 300 s)
+2026-12-01T09:00:21 suspend_rtc: sospensione...
+        … 6h51m di silenzio, poi `cycle: avvio` (processo nuovo) e base=319: il device si è riavviato …
+2026-12-02T08:15:49 suspend_rtc: base=28651 wakealarm=28741 (tra 90 s)
+2026-12-02T08:15:49 suspend_rtc: sospensione...        <- ultima riga, 15 ore dopo ancora niente
+```
+
+Nessun `risvegliato`, nessun `cycle: terminato`: il pannello resta congelato e ripartire richiede KUAL,
+perché non c'è autostart. La differenza fra le due morti e un sonno normale non era nel log — mancava il
+dato. Incrociando l'esito del giro con la durata **effettiva** della sospensione successiva:
+
+| giro precedente | richiesti | rientrata <30 s | rientrata nel tempo |
+|---|---|---|---|
+| `panel: salto il download ( wlan0=down/0)` | 90 s | **26** | **0** |
+| `panel: scaricato panel.png` | 90 s | 1 | 157 |
+
+Ventisei su ventisei. Dopo un risveglio il kernel dichiara `wlan0=down/0` per qualche secondo mentre
+l'AR6003 ricarica il firmware (`active_calibration`, `otp.bin`, `athwlan.bin`; e l'avviso
+`firmware mmc0:0001:1: parent mmc0:0001:1 should not be sleeping`): il ciclo di allora **saltava il fetch e
+sospendeva subito**, e in quello stato la sospensione abortisce dopo 10 s (il `resume` completo) e, con
+frequenza ~2/218 ≈ 1%, non torna affatto. A 90 s di cadenza sono ~660 sospensioni al giorno.
+
+Correzioni: (a) `update_panel` **aspetta il link** (`wait_link 20`, sysfs) invece di saltare il giro, e
+restituisce 0 fresco / 1 server irraggiungibile / 2 radio giù; (b) `suspend_preflight` è l'unica porta
+d'ingresso alla sospensione nel ciclo: non arma se l'ultima sospensione è stata abortita, se l'ultimo giro
+è fallito da poco o se il link non è su e stabile dopo 5 s di quiete — in quei casi usa `sleep`; (c)
+`suspend_rtc` logga `risvegliato dopo Ns (richiesti Ms)`, `sospensione abortita` sotto metà e l'errore del
+kernel da `/tmp/suspend.err`; (d) il backoff **estende** la cadenza (di notte 3600 s diventavano 300) e il
+giro senza download non si chiama più `aggiornato`; (e) all'avvio il ciclo registra l'ultima riga del log e
+`dmesg` filtrato su wdog/mmc0/suspend/resume, così la prossima morte porta con sé la causa. Il criterio per
+dichiararla risolta: **24 h con zero `sospensione abortita` e zero `giro senza aggiornamento`**. Resta
+aperta la traccia USB: `G:\DONT_HALT_ON_REPAIR` è stato creato 4 s prima della sospensione fatale, quindi i
+cicli si provano con il caricatore e la USB staccata.
+
 ## Vincoli di sicurezza
 
 - **Nessun comando** che spegne Wi-Fi, sospende o riavvia senza tua approvazione esplicita.

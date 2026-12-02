@@ -747,7 +747,27 @@ Le tre lezioni sono finite nel codice, non solo nei documenti:
   (11m40s e 30m32s) nel mezzo di `wait_wifi`, con `rc=1` e non `137` — in **D state** un processo non
   muore con `kill -9`. `cmState` è quindi solo diagnostica: `update_panel` riprova con attese crescenti
   (`for attempt in 0 5 15`, tetto ~65 s), lo stato della radio nel log arriva da sysfs
-  (`wifi_note()`), e `wifi_on` resta una voce di menu.
+  (`wifi_note()`), e `wifi_on` resta una voce di menu;
+- **e il `wait` era il vero colpevole, non il comando**: dopo aver tolto LIPC restavano due buchi
+  (34m46s e 18m42s) fra `cycle: aggiornato` e `cycle: sospensione`, cioè dentro `next_seconds` →
+  `fetch_url`. La regola generale è che il padre **non deve mai attendere** un figlio che tocca rete o
+  framebuffer: `wget` e `eips` scrivono una sentinella e il padre fa polling con un tetto (15 s e 20 s).
+  Con questa forma nessun comando può più fermare il ciclo, qualunque sia lo stato del kernel.
+- **e il blocco rimasto non era un comando, era la sospensione.** Con sentinelle e LIPC fuori dal ciclo le
+  soste sono sparite (218 sospensioni classificate: 184 nel tempo richiesto, zero più lunghe), ma il ciclo
+  è morto **dentro** `suspend_rtc` due volte in due giorni: ultima riga `sospensione...`, nessun
+  `risvegliato`, device giù 6h51m e 15h e recupero solo con un riavvio, perché nessuna voce rilancia il
+  ciclo al boot. Il dato che ha spiegato tutto è stato incrociare l'esito del giro con la durata
+  **effettiva** della sospensione: dopo un `salto il download ( wlan0=down/0)` la sospensione da 90 s
+  rientrava dopo 10 s, **26 volte su 26**; dopo un download riuscito, 157 volte su 158 durava quanto
+  chiesto. Si armava l'allarme mentre l'AR6003 ricaricava il firmware, cioè quando il `resume` è fragile
+  (`firmware mmc0:0001:1: parent … should not be sleeping`). Le difese sono tre e sono tutte nel codice:
+  `update_panel` **aspetta il link** invece di saltare il giro (e restituisce 0/1/2, così la radio giù non
+  conta come server irraggiungibile), `suspend_preflight` arma solo in stato noto (ultimo giro riuscito,
+  nessuna sospensione abortita, link su e stabile dopo 5 s di quiete) e `suspend_rtc` logga la **durata
+  reale** contro quella richiesta. L'ultima riga è quella che mancava: senza, un sonno da 90 s che rientra
+  dopo 10 e una morte definitiva si leggono allo stesso modo, e il criterio di 24 h (zero `sospensione
+  abortita`) non sarebbe misurabile.
 
 ---
 

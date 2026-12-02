@@ -128,6 +128,17 @@ config.toml -> collect() -> PanelData -> render_panel() -> PNG / HTTP
    Prima di dichiarare riuscito un ciclo si contano i download riusciti nel log, e il ciclo ora conta i
    fallimenti, allunga l'attesa (300 → 600 → 1200 → 1800 s) e usa `[panel] refresh_seconds` come
    cadenza di ripiego invece di `LOOP_SECONDS`.
+15. **La sospensione è l'unica operazione che può non tornare, quindi ha una pre-flight e una misura.**
+   Il 2026-12-01 (09:00) e il 2026-12-02 (08:15) l'ultima riga del log è `suspend_rtc: sospensione...`
+   senza `risvegliato`: device giù 6h51m e 15h, pannello congelato, recupero solo con un riavvio. Le due
+   morti avevano un giro precedente non sano, e **26 sospensioni su 26** armate con `wlan0=down/0` sono
+   rientrate dopo 10 s invece che dopo 90: è lo stato in cui l'ar6k sta ricaricando il firmware. Perciò
+   `suspend_preflight()` è l'unica porta d'ingresso alla sospensione nel ciclo (esito dell'ultimo giro,
+   sospensione precedente abortita, link da sysfs con quiete di 5 s) e `suspend_rtc` logga **durata reale
+   contro richiesta**. Il ciclo distingue i tre esiti di `update_panel` (0 fresco, 1 server, 2 radio) e il
+   backoff **estende** la cadenza invece di sostituirla. Non esiste autostart: dopo un riavvio il ciclo
+   riparte solo dal menu, e per questo la riga `cycle: avvio (… ultima-riga=…)` è la prova che la volta
+   prima si era morti dentro la sospensione.
 
 ### Configurazione
 
@@ -280,7 +291,30 @@ Confermato su un Kindle 4 (`Linux kindle 2.6.31-rt11-lab126`, FBInk lo identific
   è uscita dal percorso del ciclo. Ora `update_panel` riprova solo con attese crescenti
   (`for attempt in 0 5 15`, tetto ~65 s per giro), lo stato della radio nel log viene da
   `wifi_note()` (sysfs: `operstate`/`carrier`), e `wifi_on` resta una voce di menu. `inventory` registra
-  anche `ps`, `operstate`, `/proc/net/wireless` e `ip link` per confermare il D state sul device.
+  anche `ps`, `operstate`, `/proc/net/wireless` e `ip link` per confermare il D state sul device. Restava
+  un buco della stessa famiglia in `next_seconds` → `fetch_url` (34m46s e 18m42s): `wait` su un `wget` in
+  D state. Ora **nessun comando viene atteso con `wait`**: figlio + sentinella + polling con tetto, in
+  `fetch_url` (`"$2.done"`, 15 s) e in `draw_panel` (`/tmp/draw.done`, 20 s, con riga di log se scade);
+  `update_panel` usa un file per tentativo e **aspetta il link** (`wait_link`, 20 s) invece di saltare il
+  giro: il salto immediato lasciava sospendere con la radio a metà. Il ciclo
+  inoltre campiona la batteria **ogni 10 minuti** (`log_battery`, a tempo e non a numero di giri) con
+  livello e `Charging`, così C9 si misura da solo: a ogni giro sarebbe rumore e, con il log troncato a
+  2000 righe, accorcerebbe la storia a meno di un giorno.
+
+**Quinta puntata: il blocco rimasto è nella sospensione, non nel fetch.** Con sentinelle e LIPC fuori dal
+ciclo i buchi sono spariti (184 sospensioni su 184 finite nel tempo richiesto, zero più lunghe), ma il
+2026-12-01 e il 2026-12-02 il ciclo è morto **dentro** `suspend_rtc`: ultima riga `sospensione...` senza
+`risvegliato`, poi riavvio (lo dice `rtc1 since_epoch` che riparte da ~319 dopo essere stato a 31609) e
+pannello fermo per ore, perché nessuna voce rilancia il ciclo al boot. La correlazione che ha spiegato
+tutto: **quando il giro saltava il download (`wlan0=down/0`) la sospensione rientrava dopo 10 s, 26 volte
+su 26**; quando il download riusciva, 157 volte su 158 durava il tempo richiesto. Cioè si armava l'allarme
+mentre l'AR6003 ricaricava il firmware (`active_calibration`, `otp.bin`, `athwlan.bin`, e l'avviso
+`parent mmc0:0001:1 should not be sleeping`), e quel `resume` ogni tanto non torna. Ora `update_panel`
+aspetta il link prima di tentare, `suspend_preflight` arma solo in stato noto (con 5 s di quiete) e
+`suspend_rtc` scrive `risvegliato dopo Ns (richiesti Ms)` con `sospensione abortita` sotto metà: sono le
+due righe che avrebbero risparmiato due giorni di indagine. Restano aperti il criterio di 24 h (zero
+`sospensione abortita`, zero download saltati) e la traccia USB: `DONT_HALT_ON_REPAIR` compare 4 s prima
+della sospensione fatale, quindi i cicli si provano con il caricatore e la USB staccata.
 
 Conseguenza di progetto: **il ciclo nativo è la visualizzazione predefinita** e il browser è il ripiego
 (`/panel.html` con meta refresh, tela 600x720). La voce **Avvia pannello (ciclo RTC)** è la prima del

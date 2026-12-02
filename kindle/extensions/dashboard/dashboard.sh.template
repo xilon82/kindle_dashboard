@@ -101,6 +101,15 @@ trim_log() {
     fi
 }
 
+# Ultima riga del log, letta all'avvio del ciclo: se finisce con `sospensione...` e non con
+# `risvegliato`, la volta prima il ciclo e' morto DENTRO la sospensione. Senza questa riga quel caso
+# e' indistinguibile da un avvio normale: i due blocchi del 2026-12-01/02 si sono riconosciuti solo
+# confrontando `rtc1 since_epoch` con l'uptime, cioe' fuori dal device.
+last_log_line() {
+    [ -f "$LOG" ] || return 0
+    tail -n 1 "$LOG" 2>/dev/null
+}
+
 battery_capacity() {
     for candidate in /sys/class/power_supply/*/capacity; do
         if [ -r "$candidate" ]; then
@@ -138,17 +147,66 @@ battery_percent() {
     esac
 }
 
-# Scarica un URL in un file. BusyBox 1.7.2 non ha `wget -T`: il timeout si ottiene con un watchdog
-# in background, altrimenti un server che non risponde lascia la voce di menu appesa per sempre.
+# `powerd_test -s` e' l'unica fonte di batteria su questo K4 (sysfs `capacity` manca) e parla con
+# `powerd`: sotto sentinella come il fetch, perche' un blocco in D state non si uccide con `kill -9`.
+# Restituisce "NN% carica=Yes|No" (o "?" se il demone non risponde): la carica spiega i salti di
+# percentuale ed e' il dato che mancava per dire se il cavo ricarica davvero.
+battery_sample() {
+    sample_done=/tmp/battery.done
+    rm -f "$sample_done"
+    ( powerd_test -s >/tmp/battery.out 2>/dev/null; : >"$sample_done" ) &
+    sample_waited=0
+    while [ "$sample_waited" -lt 5 ]; do
+        if [ -f "$sample_done" ]; then
+            rm -f "$sample_done"
+            level="$(sed -n 's/.*Battery Level: \([0-9][0-9]*\)%.*/\1/p' /tmp/battery.out | head -n 1)"
+            charging="$(sed -n 's/.*Charging: \([A-Za-z]*\).*/\1/p' /tmp/battery.out | head -n 1)"
+            printf '%s%% carica=%s' "${level:-?}" "${charging:-?}"
+            return 0
+        fi
+        sleep 1
+        sample_waited=$((sample_waited + 1))
+    done
+    rm -f "$sample_done"
+    printf '?'
+    return 1
+}
+
+# La percentuale cambia di ~4 punti all'ora e il log si tronca a 2000 righe: un campione a ogni giro
+# sarebbe rumore e accorcerebbe la storia a meno di un giorno, proprio mentre serve lunga. Ogni 10
+# minuti bastano per l'autonomia (C9) e per confrontare due configurazioni. Il timer e' a tempo e non a
+# numero di giri: con 90 s di giorno e 3600 s di notte "ogni 20 giri" sarebbe 30 minuti o 20 ore.
+BATTERY_SECONDS=600
+
+log_battery() {
+    battery_now="$(date +%s)"
+    if [ $((battery_now - battery_last)) -ge "$BATTERY_SECONDS" ]; then
+        battery_last=$battery_now
+        log "batteria=$(battery_sample)"
+    fi
+}
+
+# Scarica un URL in un file. BusyBox 1.7.2 non ha `wget -T`, e un `wait` sul figlio non basta: se
+# `wget` finisce in D state (I/O di rete bloccato mentre l'interfaccia cade) `kill -9` non lo uccide e
+# il padre resta appeso con lui. E' cosi' che il 2026-12-01 il ciclo si e' fermato 34 e 18 minuti fra
+# `cycle: aggiornato` e `cycle: sospensione`. Qui il figlio scrive una sentinella e il padre fa polling
+# con un tetto: scaduto il tempo si prosegue, e il figlio orfano esce da solo quando la rete torna.
+# La sentinella e' per-chiamata (`$2.done`) perche' due fetch in volo non si confondano.
 fetch_url() {
-    "$WGET" -q -O "$2" "$1" &
-    fetch_pid=$!
-    ( sleep 15; kill -9 "$fetch_pid" 2>/dev/null ) &
-    watchdog_pid=$!
-    wait "$fetch_pid"
-    fetch_rc=$?
-    kill "$watchdog_pid" 2>/dev/null
-    return "$fetch_rc"
+    fetch_done="$2.done"
+    rm -f "$2" "$fetch_done"
+    ( "$WGET" -q -O "$2" "$1" && : >"$fetch_done" ) &
+    fetch_waited=0
+    while [ "$fetch_waited" -lt 15 ]; do
+        if [ -f "$fetch_done" ]; then
+            rm -f "$fetch_done"
+            return 0
+        fi
+        sleep 1
+        fetch_waited=$((fetch_waited + 1))
+    done
+    rm -f "$fetch_done"
+    return 1
 }
 
 # Le chiamate `lipc-*` non hanno un timeout: se il demone non risponde (wi-fi che si riassocia,
@@ -220,20 +278,58 @@ wifi_note() {
     printf '%s' "${note:-nessuna-interfaccia}"
 }
 
+# Il link e' su? Stessa fonte del kernel di `wifi_note`, ma qui e' una CONDIZIONE e non solo una nota
+# nel log: dopo un risveglio `wlan0` resta `down/0` per qualche secondo mentre l'ar6k ricarica il
+# firmware, e quello e' l'unico stato in cui la sospensione non va armata (vedi `suspend_preflight`).
+link_up() {
+    for iface in /sys/class/net/*; do
+        name="${iface##*/}"
+        case "$name" in
+            lo) continue ;;
+        esac
+        [ "$(cat "$iface/operstate" 2>/dev/null)" = "up" ] || continue
+        [ "$(cat "$iface/carrier" 2>/dev/null)" = "1" ] && return 0
+    done
+    return 1
+}
+
+# Attesa del link con tetto, stesso polling a 1 s di `fetch_url`. Il tetto e' un parametro perche'
+# qui i secondi si pagano a ogni giro (la cadenza diurna e' 90 s) e non sempre vale la pena aspettare.
+wait_link() {
+    link_waited=0
+    while [ "$link_waited" -lt "${1:-20}" ]; do
+        link_up && return 0
+        sleep 1
+        link_waited=$((link_waited + 1))
+    done
+    return 1
+}
+
 # Il pannello si scarica in un file temporaneo e sostituisce quello buono solo se è davvero un PNG:
 # un errore HTML o un file troncato non devono cancellare l'ultima immagine valida.
 # Se il download fallisce si riprova con attese crescenti, SENZA chiamare i demoni del framework:
 # dopo `echo mem` la radio impiega qualche secondo a passare traffico e il `wget` del K4 non riprova,
 # ma il recupero non deve superare ~65 s per giro, altrimenti e' il rimedio a tenere fermo il pannello.
 # Niente `wifi_on` qui: riaccendere la radio resta una scelta esplicita dal menu KUAL.
+# Esiti distinti, perche' non sono la stessa cosa: 0 pannello fresco, 1 server irraggiungibile,
+# 2 radio giu'. Contare la radio fra i fallimenti faceva scattare il backoff e ACCORCIAVA la cadenza
+# notturna da 3600 s a 300 s (sette sospensioni in 36 minuti, log del 2026-12-02).
 update_panel() {
-    tmp="$WORK_DIR/panel.new"
+    # Attesa del link prima del primo tentativo. Saltare il giro qui era peggio: lasciava sospendere
+    # con la radio a meta' — la condizione in cui la sospensione abortisce dopo 10 s (26 su 26) e,
+    # due volte in due giorni, non e' piu' tornata. E' anche l'attesa che serve dopo `echo mem`: il
+    # `wget` del K4 non riprova e la radio impiega qualche secondo a passare traffico.
+    if ! wait_link 20; then
+        log "panel: giro senza aggiornamento (radio giu', $(wifi_note))"
+        return 2
+    fi
     for attempt in 0 5 15; do
         if [ "$attempt" -gt 0 ]; then
             log "panel: riprovo tra $attempt s"
             sleep "$attempt"
         fi
-        rm -f "$tmp"
+        # Un file per tentativo: un `wget` orfano del tentativo precedente non puo' corrompere questo.
+        tmp="$WORK_DIR/panel.new.$attempt"
         if fetch_url "$(panel_url)" "$tmp"; then
             size=$(wc -c <"$tmp")
             if [ "$size" -lt 1000 ] || ! is_png "$tmp"; then
@@ -246,7 +342,8 @@ update_panel() {
             [ "$attempt" -gt 0 ] && log "panel: recuperato dopo $attempt s di attesa"
             return 0
         fi
-        log "panel: download fallito (wifi=$(wifi_note), tengo l'ultimo panel.png)"
+        rm -f "$tmp"
+        log "panel: download fallito ($(wifi_note), tengo l'ultimo panel.png)"
     done
     return 1
 }
@@ -349,6 +446,9 @@ inventory() {
     report disco sh -c "df -h | head -n 5"
     # Batteria prima/dopo un ciclo lungo: e' l'unico modo per stimare l'autonomia.
     report batteria battery_percent
+    # Quale file dice "cavo inserito": su questo K4 manca `capacity`, e finora non sapevamo quale
+    # nodo sysfs leggere. Serve alla prossima domanda aperta (sospensioni armate con la USB attaccata).
+    report power_supply sh -c 'for p in /sys/class/power_supply/*; do for f in online present status; do if [ -r "$p/$f" ]; then printf "%s/%s=" "$p" "$f"; cat "$p/$f"; fi; done; done'
     which_list
     report openssl openssl version
     report wget_help sh -c "wget --help 2>&1 | head -n 5"
@@ -447,8 +547,25 @@ loop_running() {
 }
 
 # Disegna il pannello gia' scaricato (senza rete: serve anche al warm-up).
+# `eips` scrive sul framebuffer: se framework e display sono in uno stato strano la chiamata puo'
+# restare appesa e con lei il ciclo, senza nemmeno una riga nel log. Stessa difesa del fetch:
+# sentinella e tetto, il padre non attende il figlio.
 draw_panel() {
-    "$EIPS" -f -g "$WORK_DIR/panel.png" >/dev/null 2>&1
+    draw_done=/tmp/draw.done
+    rm -f "$draw_done"
+    ( "$EIPS" -f -g "$WORK_DIR/panel.png" >/dev/null 2>&1; : >"$draw_done" ) &
+    draw_waited=0
+    while [ "$draw_waited" -lt 20 ]; do
+        if [ -f "$draw_done" ]; then
+            rm -f "$draw_done"
+            return 0
+        fi
+        sleep 1
+        draw_waited=$((draw_waited + 1))
+    done
+    rm -f "$draw_done"
+    log "draw: eips non ha risposto in 20 s"
+    return 1
 }
 
 start_loop() {
@@ -465,6 +582,7 @@ start_loop() {
     (
         # Il trap pulisce il pid anche quando lo stop uccide il processo durante il sleep.
         trap 'rm -f "$PID_FILE"' 0
+        battery_last=0
         # Dopo l'uscita di KUAL il framework ridisegna la home (prima il menu, poi la minibar con
         # Wi-Fi e batteria): i primi secondi servono refresh ravvicinati, altrimenti l'immagine resta
         # coperta per uno o due giri. Lo stop uccide comunque il processo subito.
@@ -478,6 +596,7 @@ start_loop() {
             update_panel
             draw_panel
             log "loop: disegnato panel.png"
+            log_battery
             sleep "$LOOP_SECONDS"
         done
         log "loop: terminato"
@@ -523,16 +642,27 @@ start_cycle() {
         return 0
     fi
     rm -f "$STOP_FILE"
-    log "cycle: avvio (giri=$max_rounds, 0=infinito)"
+    # L'ultima riga del log precedente: se finisce con `sospensione...` senza `risvegliato` la volta
+    # prima il ciclo e' morto dentro la sospensione. Va letta PRIMA di questa riga di avvio, che
+    # altrimenti diventerebbe lei "l'ultima riga".
+    previous="$(last_log_line)"
+    log "cycle: avvio (giri=$max_rounds, 0=infinito, ultima-riga=${previous:-vuoto})"
     (
         trap 'rm -f "$PID_FILE"' 0
+        battery_last=0
+        last_suspend_aborted=0
+        # `dmesg` filtrato: se prima della sospensione fatale il kernel ha fatto un reset del watchdog
+        # o l'MMC/ar6k ha protestato, la riga e' qui e non serve piu' ricostruirlo dal volume USB.
+        report dmesg_boot sh -c "dmesg 2>/dev/null | grep -i -e wdog -e mmc0 -e suspend -e resume | tail -n 20"
         # Il primo download vale come gli altri: se il server e' gia' giu' non serve aspettare tre
-        # giri per accorgersene.
-        if update_panel; then
-            fails=0
-        else
-            fails=1
-        fi
+        # giri per accorgersene. `last_update_rc` e' l'esito che usa `suspend_preflight`.
+        update_panel
+        last_update_rc=$?
+        case "$last_update_rc" in
+            0) fails=0 ;;
+            1) fails=1 ;;
+            *) fails=0 ;;
+        esac
         backoff=$BACKOFF_START
         for _ in 1 2 3; do
             draw_panel
@@ -545,29 +675,54 @@ start_cycle() {
             # (90 s), non i 30 s del ciclo di ripiego: una sospensione corta non aiuta nessuno.
             wait_s="$(next_seconds)" || wait_s="$REFRESH_SECONDS"
             [ "$wait_s" -ge 5 ] 2>/dev/null || wait_s="$REFRESH_SECONDS"
-            if [ "$fails" -ge "$FAILS_BEFORE_BACKOFF" ]; then
+            # Il backoff protegge da un server spento, ma ESTENDE: sostituire la cadenza accorciava la
+            # notte (3600 s -> 300 s, sette sospensioni in 36 minuti il 2026-12-02), e ogni sospensione
+            # in piu' e' un'occasione per il blocco.
+            if [ "$fails" -ge "$FAILS_BEFORE_BACKOFF" ] && [ "$backoff" -gt "$wait_s" ]; then
                 wait_s="$backoff"
-                log "cycle: $fails download falliti, sospensione $wait_s s (tetto $BACKOFF_MAX)"
+                log "cycle: $fails download falliti, sospensione estesa a $wait_s s (tetto $BACKOFF_MAX)"
                 if [ "$backoff" -lt "$BACKOFF_MAX" ]; then
                     backoff=$((backoff * 2))
                     [ "$backoff" -gt "$BACKOFF_MAX" ] && backoff=$BACKOFF_MAX
                 fi
             fi
             log "cycle: sospensione $wait_s s"
-            if ! suspend_rtc "$wait_s"; then
-                log "cycle: sospensione non riuscita, attendo con sleep"
+            if suspend_preflight; then
+                if ! suspend_rtc "$wait_s"; then
+                    log "cycle: sospensione non riuscita, attendo con sleep"
+                    sleep "$wait_s"
+                fi
+            else
+                log "cycle: sospensione rinviata ($preflight_reason), attendo con sleep"
+                # L'informazione e' stata usata una volta: al prossimo giro si torna a sospendere.
+                last_suspend_aborted=0
                 sleep "$wait_s"
             fi
             [ -f "$STOP_FILE" ] && break
-            if update_panel; then
-                fails=0
-                backoff=$BACKOFF_START
-            else
-                fails=$((fails + 1))
-            fi
+            update_panel
+            last_update_rc=$?
+            case "$last_update_rc" in
+                0)
+                    fails=0
+                    backoff=$BACKOFF_START
+                    ;;
+                1)
+                    fails=$((fails + 1))
+                    ;;
+                *)
+                    # Radio giu': non e' il server a essere irraggiungibile. Contarlo fra i fallimenti
+                    # faceva scattare il backoff e accorciava la cadenza: si riprova al giro dopo.
+                    ;;
+            esac
             draw_panel
             rounds=$((rounds + 1))
-            log "cycle: aggiornato (giro $rounds)"
+            # Regola 28: un giro che non ha scaricato niente non e' "aggiornato".
+            if [ "$last_update_rc" -eq 0 ]; then
+                log "cycle: aggiornato (giro $rounds)"
+            else
+                log "cycle: giro $rounds senza aggiornamento (rc=$last_update_rc)"
+            fi
+            log_battery
             if [ "$max_rounds" -gt 0 ] && [ "$rounds" -ge "$max_rounds" ]; then
                 log "cycle: raggiunto il limite di $max_rounds giri"
                 break
@@ -667,6 +822,14 @@ rtc_arm() {
 # Al risveglio lo script riprende e lo registra: e' la prova che la ripresa funziona.
 suspend_rtc() {
     seconds=${1:-60}
+    # La durata arriva anche dal menu (`suspend_rtc abc`): senza questa guardia `base + seconds`
+    # farebbe abortire l'aritmetica di `sh` con un messaggio che non finisce nel log.
+    case "$seconds" in
+        '' | *[!0-9]*)
+            log "suspend_rtc: durata non numerica ($seconds)"
+            return 1
+            ;;
+    esac
     if [ ! -f "$RTC_WAKEALARM" ]; then
         log "suspend_rtc: $RTC_WAKEALARM assente"
         return 1
@@ -693,9 +856,59 @@ suspend_rtc() {
         log "suspend_rtc: rilettura non supportata dal driver, provo comunque la sospensione"
     fi
     log "suspend_rtc: sospensione..."
-    echo mem >/sys/power/state 2>&1
-    # Da qui si riprende solo dopo il risveglio: la riga seguente e' la prova della ripresa.
-    log "suspend_rtc: risvegliato, uptime=$(cat /proc/uptime 2>/dev/null)"
+    suspend_start="$(date +%s)"
+    # L'errore del kernel va in un FILE: `2>&1` su uno stdout che nessuno cattura non lascia traccia,
+    # e "sospensione rifiutata" (EBUSY) resterebbe indistinguibile da "appesa per sempre".
+    echo mem >/sys/power/state 2>/tmp/suspend.err
+    suspend_rc=$?
+    suspend_err="$(cat /tmp/suspend.err 2>/dev/null)"
+    rm -f /tmp/suspend.err
+    # L'orologio avanza anche durante il sonno (e' l'RTC), quindi la differenza e' la durata REALE.
+    # E' il numero che mancava: senza, una sospensione da 90 s che rientra dopo 10 non si vede, e un
+    # blocco definitivo (nessuna riga dopo questa) sembra un sonno normale.
+    slept=$(( $(date +%s) - suspend_start ))
+    log "suspend_rtc: risvegliato dopo ${slept}s (richiesti ${seconds}s) rc=$suspend_rc${suspend_err:+ err=$suspend_err} uptime=$(cat /proc/uptime 2>/dev/null)"
+    if [ "$slept" -lt $((seconds / 2)) ]; then
+        last_suspend_aborted=1
+        log "suspend_rtc: sospensione abortita dopo ${slept}s (richiesti ${seconds}s)"
+    else
+        last_suspend_aborted=0
+    fi
+    return 0
+}
+
+# Sospendere e' l'unica operazione che puo' non tornare. Due volte in due giorni l'ultima riga del log
+# e' `sospensione...` senza `risvegliato` (2026-12-01 09:00, 2026-12-02 08:15), con il device fermo
+# 6h51m e 15h e recuperato solo con un riavvio. Entrambe le morti avevano un giro precedente NON sano:
+# tre `download fallito` di fila la prima, una sospensione abortita dopo 10 s la seconda. Qui si arma
+# solo in stato noto; altrimenti si usa `sleep`, che il ciclo prevede gia' e che costa solo batteria.
+suspend_preflight() {
+    preflight_reason=""
+    # Una sospensione abortita significa che la radio ha appena finito di ricaricare il firmware: si
+    # salta un giro e si torna ad armare (il ciclo azzera il flag quando lo usa, una volta sola).
+    if [ "${last_suspend_aborted:-0}" -ne 0 ]; then
+        preflight_reason="sospensione precedente abortita"
+        return 1
+    fi
+    if wait_link 20; then
+        # Quiete: l'ar6k chiude il reload del firmware (`firmware mmc0:0001:1: parent ... should not be
+        # sleeping`) prima di dormire, altrimenti il resume parte con l'MMC a meta' e si impicca.
+        sleep 5
+        if link_up; then
+            return 0
+        fi
+        preflight_reason="link caduto durante la quiete ($(wifi_note))"
+        return 1
+    fi
+    # Link giu' dopo 20 s. Se l'ultimo giro e' fallito da poco (sotto la soglia del backoff) la radio
+    # sta rientrando dopo il risveglio: non si arma e si riprova al giro dopo. Con `wifi_off`, o con un
+    # guasto che dura da minuti, non e' una transizione: si dorme come prima, perche' senza radio non
+    # c'e' niente da aggiornare e tenere il device sveglio consuma senza scopo.
+    if [ "${last_update_rc:-1}" -eq 1 ] && [ "${fails:-0}" -lt "$FAILS_BEFORE_BACKOFF" ]; then
+        preflight_reason="radio giu' ($(wifi_note))"
+        return 1
+    fi
+    log "suspend_preflight: link giu' dopo 20 s ($(wifi_note)), sospendo comunque"
     return 0
 }
 

@@ -145,9 +145,134 @@ def test_download_failure_retries_without_calling_framework_daemons() -> None:
     # `wait_wifi` interrogava wifid a ogni giro: e' il motivo dei blocchi, non deve tornare.
     assert "wait_wifi() {" not in template
     assert "wifi_note() {" in template
-    assert "wifi=$(wifi_note)" in body
+    assert "download fallito ($(wifi_note)" in body
     assert "for attempt in 0 5 15" in body
     assert 'log "panel: recuperato dopo' in body
+    # Un file per tentativo: un `wget` orfano non deve corrompere il tentativo successivo.
+    assert 'tmp="$WORK_DIR/panel.new.$attempt"' in body
+    # Il giro non si salta piu' subito con la radio `down/0`: si aspetta il link e poi si tenta.
+    # Il salto immediato lasciava sospendere con la radio a meta', che e' la condizione dei blocchi
+    # del 2026-12-01/02 (26 sospensioni su 26 armate in quello stato sono rientrate dopo 10 s).
+    assert "wait_link 20" in body
+    assert "giro senza aggiornamento" in body
+    assert "return 2" in body
+    assert '*"=down/0"*)' not in body
+
+
+def test_link_state_comes_from_the_kernel_only() -> None:
+    """Il pre-flight e l'attesa del link leggono `operstate`/`carrier` da sysfs: nessun demone del
+    framework, altrimenti si rientra nel D state di LIPC da cui e' cominciata questa storia."""
+    template = TEMPLATE.read_text(encoding="utf-8")
+    link = _function_body(template, "link_up")
+    assert "operstate" in link and "carrier" in link
+    for name in ("link_up", "wait_link"):
+        body = _function_body(template, name)
+        for forbidden in ("lipc", "wifid", "powerd"):
+            assert forbidden not in body, f"{name}: {forbidden}"
+
+
+def test_suspend_reports_the_real_duration_and_an_aborted_sleep() -> None:
+    """La riga che mancava: durata reale contro richiesta. Senza, una sospensione da 90 s che rientra
+    dopo 10 e' invisibile (26 su 26 quando la radio era `down/0`) e un blocco definitivo — nessuna
+    riga dopo `sospensione...` — diventa indistinguibile da un sonno normale. L'errore del kernel va
+    in un file: `2>&1` su uno stdout che nessuno cattura non lascia traccia di un EBUSY.
+    """
+    body = _function_body(TEMPLATE.read_text(encoding="utf-8"), "suspend_rtc")
+    assert "date +%s" in body
+    assert 'log "suspend_rtc: risvegliato dopo' in body
+    assert "sospensione abortita" in body
+    assert "last_suspend_aborted=1" in body
+    assert "echo mem >/sys/power/state 2>/tmp/suspend.err" in body
+
+
+def test_suspend_is_armed_only_with_a_settled_link() -> None:
+    """Le due morti (2026-12-01 09:00 e 2026-12-02 08:15) hanno avuto entrambe un giro precedente non
+    sano: tre `download fallito` di fila la prima, una sospensione abortita dopo 10 s la seconda. Il
+    pre-flight guarda l'esito dell'ultimo giro, le sospensioni abortite e il link; se la condizione
+    non c'e' il ciclo usa `sleep`, che il ramo di ripiego prevede gia'.
+    """
+    template = TEMPLATE.read_text(encoding="utf-8")
+    preflight = _function_body(template, "suspend_preflight")
+    assert "last_update_rc" in preflight
+    assert "last_suspend_aborted" in preflight
+    assert "wait_link 20" in preflight
+    assert "link_up" in preflight
+    assert "sleep 5" in preflight
+    assert "preflight_reason" in preflight
+    # Unica porta d'ingresso alla sospensione dentro il ciclo.
+    cycle = _function_body(template, "start_cycle")
+    assert "if suspend_preflight; then" in cycle
+    assert 'suspend_rtc "$wait_s"' in cycle
+    assert "sospensione rinviata" in cycle
+
+
+def test_a_round_without_a_download_is_not_logged_as_updated() -> None:
+    """Regola 28 in una forma nuova: il giro che saltava il download scriveva comunque `aggiornato`.
+    I tre esiti di `update_panel` non sono la stessa cosa, e solo l'1 (server irraggiungibile)
+    alimenta il backoff: contare la radio giu' accorciava la cadenza notturna.
+    """
+    template = TEMPLATE.read_text(encoding="utf-8")
+    assert "return 2" in _function_body(template, "update_panel")
+    cycle = _function_body(template, "start_cycle")
+    assert "last_update_rc=$?" in cycle
+    assert "giro $rounds senza aggiornamento" in cycle
+    assert cycle.count("fails=$((fails + 1))") == 1
+
+
+def test_backoff_extends_the_cadence_instead_of_shortening_it() -> None:
+    """Di notte `/next` chiede 3600 s: il backoff li trasformava in 300, 600, 1200 (sette sospensioni
+    in 36 minuti il 2026-12-02), e ogni sospensione in piu' e' un'occasione per il blocco."""
+    cycle = _function_body(TEMPLATE.read_text(encoding="utf-8"), "start_cycle")
+    assert '[ "$backoff" -gt "$wait_s" ]' in cycle
+    # L'unica assegnazione e' quella condizionata: nessun `wait_s="$backoff"` incondizionato.
+    assert cycle.count('wait_s="$backoff"') == 1
+
+
+def test_cycle_start_records_the_previous_run_and_the_boot_kernel_log() -> None:
+    """Dopo un blocco l'ultima riga e' `sospensione...` senza `risvegliato`, e il ciclo riparte solo
+    perche' qualcuno lo avvia dal menu. Senza la riga di avvio con l'ultima riga precedente e senza
+    `dmesg`, la causa va ricostruita fuori dal device (confrontando `rtc1 since_epoch` con l'uptime,
+    come e' successo il 2026-12-02).
+    """
+    template = TEMPLATE.read_text(encoding="utf-8")
+    assert "last_log_line() {" in template
+    assert "ultima-riga=${previous:-vuoto}" in template
+    assert "dmesg_boot" in template
+    assert "-e wdog" in template
+
+
+def test_fetch_and_draw_never_wait_for_the_child() -> None:
+    """`wget` ed `eips` possono restare in D state: `kill -9` non li uccide, quindi un `wait` sul
+    figlio blocca il ciclo senza scrivere nulla nel log. Il 2026-12-01 e' successo due volte (34m46s e
+    18m42s fra `cycle: aggiornato` e `cycle: sospensione`). La difesa e' una sentinella scritta dal
+    figlio e un polling con tetto nel padre: niente `wait`.
+    """
+    template = TEMPLATE.read_text(encoding="utf-8")
+    assert "wait $fetch_pid" not in template and 'wait "$fetch_pid"' not in template
+    assert 'wait "$draw_pid"' not in template
+    for body_name, marker in (("fetch_url", "fetch_done"), ("draw_panel", "draw_done")):
+        body = _function_body(template, body_name)
+        assert marker in body, body_name
+        assert ": >\"$" + marker + "\"" in body, f"{body_name}: il figlio deve scrivere la sentinella"
+        assert "sleep 1" in body, f"{body_name}: il padre deve fare polling"
+        assert "-lt 15" in body or "-lt 20" in body, f"{body_name}: manca il tetto"
+
+
+def test_battery_sample_is_time_based_and_bounded() -> None:
+    """La batteria cambia di ~4 punti all'ora: campionarla a ogni giro sarebbe rumore e, con il log
+    troncato a 2000 righe, accorcerebbe la storia. Il timer e' a tempo (90 s di giorno, 3600 s di
+    notte) e la lettura passa da `powerd_test`, quindi va sotto sentinella come il fetch.
+    """
+    template = TEMPLATE.read_text(encoding="utf-8")
+    assert "BATTERY_SECONDS=600" in template
+    body = _function_body(template, "log_battery")
+    assert "date +%s" in body
+    assert "-ge \"$BATTERY_SECONDS\"" in body
+    sample = _function_body(template, "battery_sample")
+    assert "/tmp/battery.done" in sample
+    assert "Charging:" in sample
+    # Il campione va chiamato dal ciclo e dal loop di ripiego (piu' la definizione).
+    assert template.count("log_battery") >= 3
 
 
 def test_lipc_calls_are_bounded_by_a_watchdog() -> None:
