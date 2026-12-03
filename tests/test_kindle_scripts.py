@@ -288,6 +288,11 @@ def test_lipc_calls_are_bounded_by_a_watchdog() -> None:
     assert "lipc_get() {" in template
     assert "lipc_set() {" in template
     assert template.count('kill -9 "$lipc_pid"') == 2
+    # Il valore va passato: il 2026-12-03 `lipc_set` invocava `lipc-set-prop <servizio> <proprieta'>`
+    # senza il terzo argomento, quindi ogni scrittura di proprieta' Int rispondeva rc=1 e
+    # `preventScreenSaver=1` non veniva impostata pur sembrando un problema del demone.
+    set_body = _function_body(template, "lipc_set")
+    assert '"$LIPC_SET" "$1" "$2" "$3"' in set_body
     # Nessuna chiamata diretta ai binari: sarebbe di nuovo senza limite.
     code = _code_lines()
     assert "lipc-get-prop com." not in code
@@ -371,9 +376,29 @@ def test_the_cycle_keeps_powerd_out_of_standby_without_waiting() -> None:
     template = TEMPLATE.read_text(encoding="utf-8")
     assert "( keep_awake ) >/dev/null 2>&1 &" in _function_body(template, "start_cycle")
     assert "( allow_sleep ) >/dev/null 2>&1 &" in _function_body(template, "stop_loop")
-    assert "preventScreenSaver" in _function_body(template, "keep_awake")
+    # La proprieta' vive in `powerd_screen_saver`, che le due voci di menu chiamano.
+    assert "preventScreenSaver" in _function_body(template, "powerd_screen_saver")
     code = _code_lines()
     assert "wait $lipc_pid" not in code
+
+
+def test_screen_saver_property_is_written_and_the_reason_of_a_failure_is_logged() -> None:
+    """`preventScreenSaver` e' una proprieta' **Int**: il 2026-12-03 la scrittura e' fallita due volte
+    per due motivi diversi — `lipc_set` non passava il valore, e la forma senza flag di tipo viene
+    rifiutata. Il ciclo deve tentare entrambe le forme e scrivere *perche'* ha fallito, altrimenti
+    l'unica traccia di una difesa non attiva e' il device che si riaddormenta.
+    """
+    template = TEMPLATE.read_text(encoding="utf-8")
+    body = _function_body(template, "powerd_screen_saver")
+    assert 'lipc_set com.lab126.powerd preventScreenSaver "$1"' in body
+    assert 'lipc_set com.lab126.powerd preventScreenSaver "$1" -i' in body
+    assert "forma -i" in body
+    assert "fallito" in body
+    # Le due voci di menu restano i due soli chiamanti.
+    assert "powerd_screen_saver 1" in _function_body(template, "keep_awake")
+    assert "powerd_screen_saver 0" in _function_body(template, "allow_sleep")
+    # Il messaggio del binario finisce nella riga di log del fallimento.
+    assert "/tmp/lipc.out" in _function_body(template, "lipc_set")
 
 
 def test_inventory_answers_where_the_sleep_came_from() -> None:

@@ -242,7 +242,16 @@ lipc_get() {
 }
 
 lipc_set() {
-    "$LIPC_SET" "$1" "$2" >/tmp/lipc.out 2>&1 &
+    # $1 servizio, $2 proprieta', $3 valore, $4 (opzionale) flag di tipo messo *fra servizio e
+    # proprieta'*, che e' la posizione documentata (`lipc-set-prop com.lab126.powerd -i abortSuspend 1`).
+    # Il valore va passato: senza, `lipc-set-prop` stampa l'uso ed esce con rc=1 — ed e' quello che
+    # faceva questa funzione fino al 2026-12-03 (`preventScreenSaver=1 -> fallito`), con tutte le
+    # scritture di proprieta' Int che fallivano in silenzio.
+    if [ -n "${4:-}" ]; then
+        "$LIPC_SET" "$1" "$4" "$2" "$3" >/tmp/lipc.out 2>&1 &
+    else
+        "$LIPC_SET" "$1" "$2" "$3" >/tmp/lipc.out 2>&1 &
+    fi
     lipc_pid=$!
     ( sleep 10; kill -9 "$lipc_pid" 2>/dev/null ) &
     lipc_watchdog=$!
@@ -250,7 +259,9 @@ lipc_set() {
     lipc_rc=$?
     kill "$lipc_watchdog" 2>/dev/null
     if [ "$lipc_rc" -ne 0 ]; then
-        log "lipc_set: $1=$2 non ha risposto (rc=$lipc_rc)"
+        # Il messaggio del binario sta in /tmp/lipc.out: senza, `rc=1` non distingue il valore mancante
+        # dal tipo sbagliato o dal demone muto.
+        log "lipc_set: $1 $2=$3 non ha risposto (rc=$lipc_rc) $(tr -d '\r\n' </tmp/lipc.out 2>/dev/null)"
         return 1
     fi
     return 0
@@ -402,22 +413,31 @@ check() {
     return 0
 }
 
+# `preventScreenSaver` e' una proprieta' **Int** di `powerd`. Si prova la forma documentata e poi quella
+# tipata (`-i`): sul K4 la prima ha risposto `rc=1`, e senza questa riga di log l'unico segnale sarebbe il
+# device che si riaddormenta da solo. L'esito finisce nel log a ogni avvio del ciclo, cosi' la difesa si
+# puo' verificare invece di sperarla.
+powerd_screen_saver() {
+    if lipc_set com.lab126.powerd preventScreenSaver "$1"; then
+        log "preventScreenSaver=$1 -> ok"
+        return 0
+    fi
+    if lipc_set com.lab126.powerd preventScreenSaver "$1" -i; then
+        log "preventScreenSaver=$1 -> ok (forma -i)"
+        return 0
+    fi
+    log "preventScreenSaver=$1 -> fallito: powerd puo' ancora sospendere, l'allarme di fallback lo limita a ${FALLBACK_SECONDS}s"
+    return 1
+}
+
 # Impedisce al Kindle di mostrare il salvascherino mentre il pannello e' aperto nel browser.
 # Si tocca solo una proprieta' di sistema: nessun disegno sul framebuffer, nessun framework fermato.
 keep_awake() {
-    if lipc_set com.lab126.powerd preventScreenSaver 1; then
-        log "preventScreenSaver=1 -> ok"
-    else
-        log "preventScreenSaver=1 -> fallito"
-    fi
+    powerd_screen_saver 1
 }
 
 allow_sleep() {
-    if lipc_set com.lab126.powerd preventScreenSaver 0; then
-        log "preventScreenSaver=0 -> ok"
-    else
-        log "preventScreenSaver=0 -> fallito"
-    fi
+    powerd_screen_saver 0
 }
 
 # Una riga per comando, con l'exit code: il log si legge via USB e un output multi-riga lo
@@ -463,6 +483,14 @@ inventory() {
     which_list
     report openssl openssl version
     report wget_help sh -c "wget --help 2>&1 | head -n 5"
+    # Uso reale di `lipc-*` su *questo* firmware: la posizione del flag di tipo (`-i`) cambia fra
+    # versioni, e sbagliarla costa una proprieta' Int non impostata, senza nessun errore visibile.
+    if [ -n "$LIPC_SET" ]; then
+        report lipc_set_usage "$LIPC_SET"
+    fi
+    if [ -n "$LIPC_GET" ]; then
+        report lipc_get_usage "$LIPC_GET"
+    fi
     report rtc ls -l /sys/class/rtc
     report power_state cat /sys/power/state
     # Da dove puo' arrivare un sonno che non abbiamo chiesto: se il kernel espone `wake_lock` /
