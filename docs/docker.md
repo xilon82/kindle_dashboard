@@ -214,8 +214,8 @@ Cosa aspettarsi con il `config.example.toml` (verificato su questa immagine):
 |---|---|
 | `docker compose ps` | `running`, poi `healthy` (start period 10 s + primo intervallo) |
 | `curl -s http://localhost:8787/health` | `ok` |
-| `curl -s .../panel.png -o panel.png` | HTTP 200 e un PNG **600x720 in scala di grigi** (modalità `L`) |
-| `docker compose run ... render` | stampa `pannello 600x720 scritto in ...` e crea il file |
+| `curl -s .../panel.png -o panel.png` | HTTP 200 e un PNG **600x800 in scala di grigi** (modalità `L`) |
+| `docker compose run ... render` | stampa `pannello 600x800 scritto in ...` e crea il file |
 
 L'esempio attiva il mare e i dettagli dei treni (`stop_details = true`), quindi il primo render fa
 più chiamate: meteo, mare, tabellone e una per treno mostrato. Senza rete il PNG si disegna lo stesso,
@@ -363,7 +363,7 @@ docker compose up -d
 docker compose ps                                            # running → healthy
 curl -fsS http://127.0.0.1:8787/health && echo               # ok
 curl -fsS http://127.0.0.1:8787/panel.png -o /tmp/panel.png
-file /tmp/panel.png                                          # PNG ... 600 x 720
+file /tmp/panel.png                                          # PNG ... 600 x 800
 rm -f cache/weather.json                                     # solo se sono cambiati i campi
 
 # 4. Se qualcosa non torna

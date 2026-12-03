@@ -22,8 +22,9 @@ from .timezone_utils import zone
 
 # Se telefono e Kindle chiedono il pannello nello stesso istante si raccoglie una volta sola.
 _COLLECT_GUARD_SECONDS = 5
-# Altezza richiedibile dai client nativi (`?h=800`): il framebuffer del Kindle 4 è 600x800, mentre la
-# tela servita al browser è 600x720 perché la barra degli indirizzi toglie ~70 px. Fuori da questo
+# Altezza richiedibile con `?h=NNN`: il framebuffer del Kindle 4 è 600x800 ed è la tela di tutti (il
+# browser riceve la stessa immagine e la scala via CSS), mentre `?h=720` resta per il motore del K4, che
+# non supporta `max-height:100vh` e a 800 lascerebbe sotto la barra gli ultimi 80 px. Fuori da questo
 # intervallo la richiesta viene ignorata e vale l'altezza di configurazione.
 _NATIVE_HEIGHT_MIN = 200
 _NATIVE_HEIGHT_MAX = 1600

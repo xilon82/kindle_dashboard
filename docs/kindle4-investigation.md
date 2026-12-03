@@ -44,7 +44,7 @@ config.toml -> collect() -> PanelData -> render_panel() -> PNG in memoria -> HTT
 | rotte | `kindle_dashboard/server.py:131` | `/panel.png`, `/health`, `/panel.html` e `/`, il resto 404 |
 | header | `kindle_dashboard/server.py:154` | `Content-Type`, `Content-Length`, `Cache-Control: no-store` |
 | pagina | `kindle_dashboard/server.py:105` | `<meta http-equiv="refresh">` + `<img src="/panel.png?t=<epoch>">` |
-| risoluzione | `kindle_dashboard/config.py:21` | default **600x720**, non 600x800 (vedi §3) |
+| risoluzione | `kindle_dashboard/config.py:21` | default **600x800** dal 2026-12-03 (prima 600x720): è la tela del framebuffer, la stessa per browser e device (vedi §3) |
 | cadenza | `kindle_dashboard/schedule.py:22` | giorno/notte e clamp al prossimo cambio di fascia |
 | estensione | `kindle/extensions/dashboard/dashboard.sh.template` | solo diagnostica: nessun disegno del pannello |
 
@@ -70,10 +70,14 @@ Conseguenze, in ordine di importanza per l'indagine:
    grigi 8 bit, nessun alpha, nessuna palette, nessun interlacciamento. Se `eips` non lo mostra,
    **non è (solo) un problema di formato**: le varianti RGB/1 bit/palette servono a dimostrarlo,
    non a «trovare quello giusto».
-2. La tela del pannello è **600x720**, non 600x800: l'altezza è ridotta perché nel browser la barra
+2. La tela del pannello era **600x720**, non 600x800: l'altezza era ridotta perché nel browser la barra
    degli indirizzi toglie ~70 px (`config.toml`, sezione `[panel]`). Un disegno nativo a schermo
-   intero vorrebbe invece 600x800 o la geometria reale del framebuffer: sono due target diversi e
-   non vanno confusi. `docs/preview.png` è 600x800 perché è un'immagine di documentazione.
+   intero vuole invece 600x800 o la geometria reale del framebuffer: sono due target diversi e non
+   vanno confusi. `docs/preview.png` è 600x800 perché è un'immagine di documentazione.
+   **Aggiornamento 2026-12-03:** la tela è ora 600x800 per tutti — due altezze non erano due rese
+   equivalenti (il fattore di scala dipende dall'altezza, non dalla larghezza) e l'anteprima a 720
+   nascondeva i troncamenti del device. Il browser scala la stessa immagine via CSS; `?h=720` resta
+   per il suo motore, che non supporta `max-height:100vh`.
 
 ## 4. Inventario del device (letto via USB, sola lettura)
 
@@ -265,6 +269,9 @@ Il primo ciclo con download ha mostrato due difetti visivi, entrambi spiegati:
 Correzione: il server accetta `?h=NNN` (200-1600, validato) e il client nativo chiede **`h=800`**.
 Verificato sul container: `panel.png?h=800` → `600x800`, `L`, 8 bit. Il browser resta a 720: la
 configurazione non cambia e l'endpoint senza parametro si comporta come prima.
+**Aggiornamento 2026-12-03:** l'endpoint senza parametro serve ora **600x800** anche al browser, che
+scala la stessa immagine del device (due tele diverse nascondevano i troncamenti del Kindle); `?h=720`
+resta il modo per chiedere la vecchia tela, utile al motore del K4.
 
 ### 5.5 La minibar della home copre il pannello per i primi secondi (2026-11-14)
 
