@@ -183,6 +183,8 @@ def test_suspend_reports_the_real_duration_and_an_aborted_sleep() -> None:
     assert "sospensione abortita" in body
     assert "last_suspend_aborted=1" in body
     assert "echo mem >/sys/power/state 2>/tmp/suspend.err" in body
+    # La riga "rilettura non supportata" e' costante: una volta per esecuzione, non a ogni giro.
+    assert "rtc_readback_warned" in body
 
 
 def test_suspend_is_armed_only_with_a_settled_link() -> None:
@@ -303,3 +305,86 @@ def test_cycle_falls_back_to_the_daily_cadence_and_backs_off() -> None:
     assert "BACKOFF_MAX" in template
     # Il ciclo deve contare i download falliti: senza il contatore il backoff non si attiva mai.
     assert "fails=$((fails + 1))" in template
+def test_a_fallback_alarm_is_armed_after_every_resume() -> None:
+    """Il 2026-12-03 il device si e' addormentato **tre volte senza un `echo mem` del ciclo**: buchi
+    di 70, 40 e 45 minuti con il salvaschermo a schermo, `dmesg` con `TimeSuspended=4213`/`2678` e
+    recupero solo col tasto accensione. Era `powerd`: dopo ~600 s di inattivita' sospende senza armare
+    nulla. Dopo ogni risveglio il ciclo ri-arma l'RTC, cosi' qualunque sonno non nostro rientra entro
+    `FALLBACK_SECONDS`. L'helper resta solo sysfs: se entrasse LIPC qui, un D state fermerebbe il
+    ciclo proprio nel punto che deve salvarlo.
+    """
+    template = TEMPLATE.read_text(encoding="utf-8")
+    assert "FALLBACK_SECONDS=120" in template
+    body = _function_body(template, "arm_fallback")
+    assert "RTC_WAKEALARM" in body and "since_epoch" in body
+    assert 'echo "$fallback_ts" >"$RTC_WAKEALARM"' in body
+    # Un allarme rimasto da prima va disarmato: `0` e' il modo documentato.
+    assert 'echo 0 >"$RTC_WAKEALARM"' in body
+    for forbidden in ("lipc", "powerd", "wifi"):
+        assert forbidden not in body, f"arm_fallback: {forbidden}"
+    # Armato subito dopo la ripresa e all'avvio del ciclo (prima finestra sveglia).
+    assert "arm_fallback" in _function_body(template, "suspend_rtc")
+    assert "arm_fallback" in _function_body(template, "start_cycle")
+
+
+def test_a_sleep_we_did_not_ask_for_is_logged() -> None:
+    """Un sonno non armato da noi non lascia traccia: il 2026-12-03 il log saltava da
+    `risvegliato dopo 91s` a 45 minuti dopo, senza una riga che dicesse «ho dormito». La misura che lo
+    rende visibile e' parete meno `/proc/uptime`, che sul K4 non conta il tempo sospeso (104 s di
+    parete contro 15 s di uptime fra due risvegli). La soglia e' in una costante: un giro lento per i
+    tentativi di download dura ~65 s e non deve diventare un falso allarme.
+    """
+    template = TEMPLATE.read_text(encoding="utf-8")
+    assert "HIDDEN_SLEEP_SECONDS=" in template
+    assert "/proc/uptime" in _function_body(template, "uptime_seconds")
+    body = _function_body(template, "hidden_sleep")
+    # Le guardie servono: in `sh` un'aritmetica con un operando vuoto abortisce il ciclo.
+    assert body.count("*[!0-9]*)") >= 2
+    cycle = _function_body(template, "start_cycle")
+    assert 'hidden_slept="$(hidden_sleep "$awake_wall_start" "$awake_up_start")"' in cycle
+    assert "sonno non armato dal ciclo" in cycle
+    # Le due misure si prendono subito prima del download, non dopo: l'attesa del link e i tentativi
+    # sono tempo sveglio e non devono finire nel conto del sonno.
+    assert 'awake_up_start="$(uptime_seconds)"\n            update_panel' in cycle
+
+
+def test_loop_running_checks_the_identity_and_not_only_the_pid() -> None:
+    """Regola 14, corollario: `kill -0` dice che il pid esiste, non che sia il nostro ciclo. Il
+    2026-12-03 `stop` ha "fermato" il pid 2019 mentre `ps` mostrava due `dashboard.sh` di troppo;
+    con un pid riusato `start_cycle` risponderebbe «gia' in esecuzione» a un ciclo che non c'e'.
+    L'identita' si legge da `/proc/<pid>/cmdline`.
+    """
+    body = _function_body(TEMPLATE.read_text(encoding="utf-8"), "loop_running")
+    assert "/proc/$loop_pid/cmdline" in body
+    assert "dashboard.sh" in body
+    assert 'kill -0 "$loop_pid"' in body
+    # Il contenuto del pid file deve essere numerico prima di finire in un percorso.
+    assert "*[!0-9]*)" in body
+
+
+def test_the_cycle_keeps_powerd_out_of_standby_without_waiting() -> None:
+    """Con `preventScreenSaver=1` `powerd` ignora la propria richiesta di sospensione (*«Prevent screen
+    saver set. Ignoring power button»*), che e' l'unica difesa contro il sonno senza allarme. La
+    chiamata e' fire-and-forget: `lipc` puo' restare in D state (2026-12-01: 23 minuti dentro
+    `wifi_on`) e il ciclo non deve aspettarla, quindi niente `wait` su questo percorso.
+    """
+    template = TEMPLATE.read_text(encoding="utf-8")
+    assert "( keep_awake ) >/dev/null 2>&1 &" in _function_body(template, "start_cycle")
+    assert "( allow_sleep ) >/dev/null 2>&1 &" in _function_body(template, "stop_loop")
+    assert "preventScreenSaver" in _function_body(template, "keep_awake")
+    code = _code_lines()
+    assert "wait $lipc_pid" not in code
+
+
+def test_inventory_answers_where_the_sleep_came_from() -> None:
+    """Le due domande rimaste aperte il 2026-12-03: (a) il kernel espone `wake_lock` (variante tutta
+    sysfs)? (b) i `dashboard.sh` di troppo sono in D state e su cosa sono fermi? E il numero che ha
+    spiegato tutto, `TimeSuspended`, deve restare nell'inventario.
+    """
+    body = _function_body(TEMPLATE.read_text(encoding="utf-8"), "inventory")
+    assert "/sys/power/wake_lock" in body
+    assert "/sys/power/wake_unlock" in body
+    assert "processi_stato" in body
+    assert "wchan" in body
+    assert "TimeSuspended" in body
+

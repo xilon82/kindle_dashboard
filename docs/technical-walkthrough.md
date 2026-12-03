@@ -768,6 +768,15 @@ Le tre lezioni sono finite nel codice, non solo nei documenti:
   reale** contro quella richiesta. L'ultima riga è quella che mancava: senza, un sonno da 90 s che rientra
   dopo 10 e una morte definitiva si leggono allo stesso modo, e il criterio di 24 h (zero `sospensione
   abortita`) non sarebbe misurabile.
+- **e l'ultimo sonno non era nostro, era `powerd`.** Il 2026-12-03 tre buchi (70, 40 e 45 minuti) con il
+  **salvaschermo** a schermo e recupero solo col tasto accensione: il processo del ciclo era vivo e non
+  aveva armato quei sonni. `dmesg` dava la misura (`Battery: Resume - TimeSuspended(secs)=4213`/`2678`) e
+  `powerd_test -s`, dopo il risveglio, un `Active` con 599 s di conto appena ripartito: era `powerd`, che
+  dopo ~600 s di inattività dell'utente entra in `Ready to suspend` e dorme **senza allarme**. Tre difese e
+  una lezione: `preventScreenSaver=1` impostato dal ciclo in fire-and-forget (con quella proprietà `powerd`
+  ignora la propria richiesta di sospensione), un allarme di fallback ri-armato a 120 s dopo ogni risveglio,
+  e la riga `sonno non armato dal ciclo` misurata come parete meno `/proc/uptime`. La lezione: **un buco nel
+  log non dice da solo chi ha dormito**; serve il numero del kernel, non l'assenza di righe.
 
 ---
 
@@ -796,7 +805,7 @@ I payload veri stanno in `tests/fixtures/` (`weather_openmeteo.json`, `marine_op
 | `test_waste.py` | ricorrenze e giorni della differenziata |
 | `test_server.py` | `/health`, `/panel.png`, `/panel.html`, `/next`, 404, altezza `?h=` (valida 200-1600, passa al renderer), porta non rubabile, guardia anti-doppione |
 | `test_fonts.py` | TTF spedito presente e usato da `load()`, `OFL.txt` accanto ai binari, ordine dei ripieghi, copertura di `REQUIRED_GLYPHS` |
-| `test_kindle_scripts.py` | `menu.json` allineato ai rami del `case`, azione deployata, template in LF, graffe bilanciate, un solo segnaposto per valore, `deploy.ps1` che rende `HOST`/`PORT`/`REFRESH_SECONDS` da config, opzioni assenti in BusyBox 1.7.2, ciclo nativo come prima voce, ripiego di cadenza e backoff |
+| `test_kindle_scripts.py` | `menu.json` allineato ai rami del `case`, azione deployata, template in LF, graffe bilanciate, un solo segnaposto per valore, `deploy.ps1` che rende `HOST`/`PORT`/`REFRESH_SECONDS` da config, opzioni assenti in BusyBox 1.7.2, ciclo nativo come prima voce, ripiego di cadenza e backoff, allarme di fallback dopo ogni risveglio, riga del sonno non armato, `loop_running` che legge `/proc/<pid>/cmdline`, `preventScreenSaver` fire-and-forget |
 
 Il numero di test non è scritto qui apposta: cambia a ogni modifica e un conteggio fisso invecchia
 subito (era già successo). Il totale lo stampa `python -m pytest -q`.

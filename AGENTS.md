@@ -138,7 +138,12 @@ config.toml -> collect() -> PanelData -> render_panel() -> PNG / HTTP
    contro richiesta**. Il ciclo distingue i tre esiti di `update_panel` (0 fresco, 1 server, 2 radio) e il
    backoff **estende** la cadenza invece di sostituirla. Non esiste autostart: dopo un riavvio il ciclo
    riparte solo dal menu, e per questo la riga `cycle: avvio (… ultima-riga=…)` è la prova che la volta
-   prima si era morti dentro la sospensione.
+   prima si era morti dentro la sospensione. Dal 2026-12-03 l'invariante ha due gambe in più: **nessun sonno
+   deve restare senza allarme** (`arm_fallback` ri-arma l'RTC a 120 s dopo ogni risveglio, così un sonno non
+   nostro rientra entro due minuti invece che entro ore) e **`powerd` non deve decidere lui**
+   (`preventScreenSaver=1` in fire-and-forget all'avvio, `0` allo stop: con quella proprietà ignora la
+   propria richiesta di sospensione, mentre il suo standby non arma nulla e l'unica sveglia resta il tasto).
+   La spia è la riga `sonno non armato dal ciclo di Ns`, misurata come parete meno `/proc/uptime`.
 
 ### Configurazione
 
@@ -255,8 +260,13 @@ Confermato su un Kindle 4 (`Linux kindle 2.6.31-rt11-lab126`, FBInk lo identific
   sospende con `echo mem > /sys/power/state`. La rilettura di `wakealarm` è vuota (driver) ma
   l'allarme è armato: verificato **61 s con uptime continuo** (ripresa, non riavvio).
 - `powerd_test`: lo stato si legge con **`-s`**; **`-h` non è help** ma «power button held» e spegne
-  lo schermo. `powerd` entra da solo in standby dopo ~600 s di inattività. `-s` stampa anche la
-  batteria: è il ripiego di `battery_percent` quando `/sys/class/power_supply/*/capacity` non c'è.
+  lo schermo. `powerd` entra da solo in standby dopo ~600 s di inattività dell'utente (`Active` →
+  `Screen Saver` → `Ready to suspend`), e **quello standby non arma l'RTC**: l'unica sveglia resta il
+  tasto accensione, ed è così che il pannello è rimasto fermo 70, 40 e 45 minuti il 2026-12-03 (salvaschermo
+  a schermo, `dmesg` con `TimeSuspended=4213`/`2678`). `preventScreenSaver=1` fa *ignorare* a `powerd` la
+  propria richiesta di sospensione, quindi il ciclo la imposta all'avvio in fire-and-forget; in più
+  `arm_fallback` ri-arma l'RTC a 120 s dopo ogni risveglio. `-s` stampa anche la batteria: è il ripiego di
+  `battery_percent` quando `/sys/class/power_supply/*/capacity` non c'è.
 - **ciclo autonomo**: `cycle` disegna, chiede `/next` al server (cadenza giorno/notte), sospende con
   l'RTC e al risveglio riscarica. Lo stop è lo stesso di `loop` (file STOP + `kill`), quindi uccide
   il processo prima che si addormenti e non lascia il device sospeso. Verificato su 3 giri: risvegli
@@ -315,6 +325,21 @@ aspetta il link prima di tentare, `suspend_preflight` arma solo in stato noto (c
 due righe che avrebbero risparmiato due giorni di indagine. Restano aperti il criterio di 24 h (zero
 `sospensione abortita`, zero download saltati) e la traccia USB: `DONT_HALT_ON_REPAIR` compare 4 s prima
 della sospensione fatale, quindi i cicli si provano con il caricatore e la USB staccata.
+
+**Sesta puntata: il sonno che non armavamo noi, cioè `powerd`.** Il 2026-12-03 il pannello si è fermato tre
+volte (buchi di 70, 40 e 45 minuti) e ogni volta si è ripreso **premendo una volta il tasto accensione**,
+con il salvaschermo a schermo. Non era il ciclo: il processo era vivo e senza righe «anomale» prima del
+buco. La prova sta in `dmesg`: `Battery: Resume - TimeSuspended(secs)=4213` e `2678`, cioè il device era
+**dormiente** per tutta la durata del buco, e nessuna riga `suspend_rtc` aveva armato quel sonno; dopo il
+risveglio `powerd_test -s` dice `Powerd state: Active, Remaining time in this state: 599` con
+`prevent_screen_saver:0`. È `powerd`: dopo ~600 s di inattività entra in `Ready to suspend` e sospende
+**senza allarme RTC** (l'unica sveglia resta il tasto), e in quello stato il Wi-Fi non passa più traffico —
+infatti i tre episodi cominciano tutti con `download fallito ( wlan0=down/0)`, che la quinta puntata
+attribuiva solo all'ar6k. Difese: `preventScreenSaver=1` (che fa *ignorare* a `powerd` la propria richiesta:
+«Prevent screen saver set. Ignoring power button») impostato dal ciclo in fire-and-forget, l'allarme di
+fallback ri-armato a 120 s dopo ogni risveglio, e la riga `sonno non armato dal ciclo` misurata come parete
+meno `/proc/uptime`. Criterio di accettazione: 24 h senza `sonno non armato dal ciclo` e senza buchi
+maggiori di `wait_s + 200 s`.
 
 Conseguenza di progetto: **il ciclo nativo è la visualizzazione predefinita** e il browser è il ripiego
 (`/panel.html` con meta refresh, tela 600x720). La voce **Avvia pannello (ciclo RTC)** è la prima del

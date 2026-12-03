@@ -37,6 +37,17 @@ BACKOFF_MAX=1800
 # Il framebuffer e' 600x800, mentre la tela servita al browser e' 600x720 (barra degli indirizzi):
 # il client nativo chiede l'altezza piena, altrimenti gli ultimi 80 px restano quelli di KUAL.
 NATIVE_HEIGHT=800
+# Allarme di sicurezza ri-armato dopo OGNI risveglio. Il 2026-12-03 il device si e' addormentato tre
+# volte senza un nostro `echo mem` (buchi di 70, 40 e 45 minuti, con il salvaschermo a schermo e
+# `dmesg` che diceva `Battery: Resume - TimeSuspended(secs)=4213` e `2678`): era `powerd` che dopo
+# ~600 s di inattivita' sospende senza armare nulla, quindi l'unica sveglia restava il tasto
+# accensione. Con questo allarme una sospensione non nostra rientra entro due minuti.
+FALLBACK_SECONDS=120
+# Sonno "nascosto" massimo accettabile DENTRO un giro (fra il risveglio e il disegno), misurato
+# confrontando l'orologio di parete con `/proc/uptime`, che sul K4 **non** conta il tempo sospeso
+# (verificato: 104 s di parete contro 15 s di uptime fra due risvegli). Oltre la soglia si scrive una
+# riga nel log: senza, un sonno di 45 minuti sembra solo un giro lento.
+HIDDEN_SLEEP_SECONDS=60
 
 # KUAL lancia gli script con un PATH minimo: senza questo, "wget" puo' sembrare assente.
 export PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
@@ -454,11 +465,22 @@ inventory() {
     report wget_help sh -c "wget --help 2>&1 | head -n 5"
     report rtc ls -l /sys/class/rtc
     report power_state cat /sys/power/state
+    # Da dove puo' arrivare un sonno che non abbiamo chiesto: se il kernel espone `wake_lock` /
+    # `wake_unlock` si puo' tenere il device sveglio tutta in sysfs (nessun LIPC nel percorso del
+    # ciclo); se non ci sono, l'unica leva e' la proprieta' `preventScreenSaver` di `powerd`, che
+    # dopo questo elenco risulta leggibile in `powerd_status` come `prevent_screen_saver`.
+    report sys_power sh -c "ls /sys/power 2>/dev/null"
+    report wake_lock sh -c "cat /sys/power/wake_lock 2>/dev/null"
+    report wake_unlock sh -c "cat /sys/power/wake_unlock 2>/dev/null"
     report processi sh -c "ps | grep -e powerd -e wifid -e framework -e cvm"
     # Prova per il blocco del 2026-12-01: se qui `lipc-get-prop` compare in stato D, e' il driver a
     # tenere fermo il ciclo e nessun `kill -9` lo libera. Le letture di rete sono dal kernel, non da
     # LIPC, perche' e' proprio LIPC che in quel momento non risponde.
     report processi_lipc sh -c "ps | grep -e lipc -e dashboard.sh"
+    # Stato (D/S) e punto di blocco dei nostri processi, con l'identita' presa da `/proc`. Il
+    # 2026-12-03 `ps` mostrava due `dashboard.sh` che non dovevano esserci: un processo in D state non
+    # muore con `kill -9`, non scrive nel log, e senza questa riga e' indistinguibile da un ciclo morto.
+    report processi_stato sh -c 'for p in /proc/[0-9]*; do c=$(tr "\000" " " <"$p/cmdline" 2>/dev/null); case "$c" in *dashboard.sh*) s=$(sed "s/.*) //" "$p/stat" 2>/dev/null); s=${s%% *}; printf "%s state=%s wchan=%s\n" "${p#/proc/}" "$s" "$(cat "$p/wchan" 2>/dev/null)";; esac; done'
     report net_operstate sh -c 'for i in /sys/class/net/*; do printf "%s=" "$i"; cat "$i/operstate" 2>/dev/null; done'
     report wireless cat /proc/net/wireless
     report ip_link ip link
@@ -485,7 +507,11 @@ inventory() {
     # `powerd` non espone nessuna proprieta' RTC (9 nomi testati, tutti rifiutati).
     rtc_info
     report powerd_status sh -c "powerd_test -s 2>&1 | head -n 10"
-    report dmesg sh -c "dmesg 2>/dev/null | tail -n 15"
+    # `TimeSuspended` e' il numero che il 2026-12-03 ha spiegato tutto: dice per quanti secondi il
+    # device e' rimasto giu' nell'ultima sospensione, e non e' la durata chiesta dal ciclo (4213 s
+    # contro 90). Con il salvaschermo a schermo e' la firma di `powerd` che sospende da solo.
+    report dmesg_suspend sh -c "dmesg 2>/dev/null | grep -i -e TimeSuspended -e 'powering off in suspend' -e 'Suspending console' | tail -n 10"
+    report dmesg sh -c "dmesg 2>/dev/null | tail -n 40"
     # Uso reale di powerd_test: e' il meccanismo nativo Lab126 e non va inventato. Senza argomenti
     # stampa l'uso; `-h` NON e' help ma "simula power button held" (spegne lo schermo): si usa `s`,
     # che stampa solo lo stato.
@@ -543,6 +569,24 @@ loop_running() {
     [ -f "$PID_FILE" ] || return 1
     loop_pid="$(cat "$PID_FILE" 2>/dev/null)"
     [ -n "$loop_pid" ] || return 1
+    case "$loop_pid" in
+        '' | *[!0-9]*)
+            return 1
+            ;;
+    esac
+    # `kill -0` da solo non dice CHE COSA e' quel pid: dopo un riavvio, o con il contatore dei pid che
+    # gira, il numero nel file puo' appartenere a un altro processo. Il 2026-12-03 `stop` ha
+    # "fermato" il pid 2019 mentre `ps` mostrava due `dashboard.sh` di troppo, e con un pid riusato
+    # `start_cycle` risponderebbe "gia' in esecuzione" a un ciclo che non c'e'. Qui si guarda /proc.
+    if [ -r "/proc/$loop_pid/cmdline" ]; then
+        case "$(tr '\000' ' ' <"/proc/$loop_pid/cmdline" 2>/dev/null)" in
+            *dashboard.sh*)
+                ;;
+            *)
+                return 1
+                ;;
+        esac
+    fi
     kill -0 "$loop_pid" 2>/dev/null
 }
 
@@ -615,6 +659,10 @@ stop_loop() {
         # pid riusato da un altro processo farebbe credere al ciclo ancora attivo.
         rm -f "$PID_FILE"
         log "loop: fermato (pid $loop_pid)"
+        # Senza ciclo il salvascherino puo' tornare. Fire-and-forget: `lipc` puo' restare in D state
+        # e "Ferma ciclo" non deve appendersi (regola 32); nel caso peggiore la proprieta' resta a 1 e
+        # si riporta a 0 con la voce di menu "Riattiva salvascherino".
+        ( allow_sleep ) >/dev/null 2>&1 &
     else
         rm -f "$PID_FILE"
         log "loop: non in esecuzione"
@@ -654,6 +702,13 @@ start_cycle() {
         # `dmesg` filtrato: se prima della sospensione fatale il kernel ha fatto un reset del watchdog
         # o l'MMC/ar6k ha protestato, la riga e' qui e non serve piu' ricostruirlo dal volume USB.
         report dmesg_boot sh -c "dmesg 2>/dev/null | grep -i -e wdog -e mmc0 -e suspend -e resume | tail -n 20"
+        # `powerd` addormenta il device da solo dopo ~600 s di inattivita' e quel sonno non ha un
+        # allarme: chiedergli di non farlo e' l'unica difesa vera (con la proprieta' attiva ignora la
+        # propria richiesta, "Prevent screen saver set. Ignoring power button"). Fire-and-forget,
+        # perche' `lipc` puo' restare in D state e il ciclo non deve aspettarlo (regole 32-34).
+        ( keep_awake ) >/dev/null 2>&1 &
+        # Allarme di sicurezza per la prima finestra sveglia: warm-up piu' primo `/next`.
+        arm_fallback
         # Il primo download vale come gli altri: se il server e' gia' giu' non serve aspettare tre
         # giri per accorgersene. `last_update_rc` e' l'esito che usa `suspend_preflight`.
         update_panel
@@ -699,6 +754,10 @@ start_cycle() {
                 sleep "$wait_s"
             fi
             [ -f "$STOP_FILE" ] && break
+            # Finestra "sveglia": orologio di parete e uptime presi insieme, per accorgersi di un sonno
+            # che non abbiamo chiesto noi (vedi `hidden_sleep`).
+            awake_wall_start="$(date +%s)"
+            awake_up_start="$(uptime_seconds)"
             update_panel
             last_update_rc=$?
             case "$last_update_rc" in
@@ -721,6 +780,12 @@ start_cycle() {
                 log "cycle: aggiornato (giro $rounds)"
             else
                 log "cycle: giro $rounds senza aggiornamento (rc=$last_update_rc)"
+            fi
+            # Sonno non armato dal ciclo: e' la riga che il 2026-12-03 avrebbe risparmiato un'ora di
+            # indagine (tre buchi da 70, 40 e 45 minuti senza nessuna anomalia a monte).
+            hidden_slept="$(hidden_sleep "$awake_wall_start" "$awake_up_start")"
+            if [ "$hidden_slept" -gt "$HIDDEN_SLEEP_SECONDS" ]; then
+                log "cycle: sonno non armato dal ciclo di ${hidden_slept}s nel giro $rounds"
             fi
             log_battery
             if [ "$max_rounds" -gt 0 ] && [ "$rounds" -ge "$max_rounds" ]; then
@@ -787,6 +852,62 @@ wifi_cycle() {
 RTC_DIR="/sys/class/rtc/rtc1"
 RTC_WAKEALARM="$RTC_DIR/wakealarm"
 
+# Secondi di uptime interi, o stringa vuota se illeggibile. `/proc/uptime` sul K4 **esclude** il
+# tempo sospeso: e' la sola misura che distingue "il giro e' stato lento" da "il device ha dormito
+# senza che lo chiedessimo".
+uptime_seconds() {
+    set -- $(cat /proc/uptime 2>/dev/null)
+    printf '%s' "${1%%.*}"
+}
+
+# Quanti secondi sono passati DENTRO una finestra che doveva restare sveglia: la differenza fra
+# orologio di parete e uptime. Zero se una delle due misure non e' numerica, perche' una riga
+# sbagliata nel log costa piu' di una riga mancante.
+hidden_sleep() {
+    case "$1" in
+        '' | *[!0-9]*)
+            printf '0'
+            return 0
+            ;;
+    esac
+    case "$2" in
+        '' | *[!0-9]*)
+            printf '0'
+            return 0
+            ;;
+    esac
+    up_now="$(uptime_seconds)"
+    case "$up_now" in
+        '' | *[!0-9]*)
+            printf '0'
+            return 0
+            ;;
+    esac
+    printf '%s' "$(( $(date +%s) - $1 - up_now + $2 ))"
+}
+
+# Arma l'allarme RTC a breve scadenza. Si chiama DOPO ogni risveglio: scade sempre quando siamo gia'
+# svegli (la finestra sveglia dura ~25 s, l'allarme FALLBACK_SECONDS), quindi non lascia eventi
+# pendenti, e la sospensione successiva lo sostituisce col valore giusto. Se invece a sospendere e'
+# stato `powerd` — che non arma niente — e' l'unica cosa che ci riporta su.
+arm_fallback() {
+    fallback_base="$(cat "$RTC_DIR/since_epoch" 2>/dev/null)"
+    case "$fallback_base" in
+        '' | *[!0-9]*)
+            log "arm_fallback: since_epoch non leggibile ($fallback_base)"
+            return 1
+            ;;
+    esac
+    fallback_ts=$((fallback_base + FALLBACK_SECONDS))
+    echo 0 >"$RTC_WAKEALARM" 2>/dev/null
+    if ! echo "$fallback_ts" >"$RTC_WAKEALARM" 2>/dev/null; then
+        log "arm_fallback: scrittura di $fallback_ts in $RTC_WAKEALARM fallita"
+        return 1
+    fi
+    log "arm_fallback: allarme a $fallback_ts (tra ${FALLBACK_SECONDS}s, base=$fallback_base)"
+    return 0
+}
+
 rtc_info() {
     for rtc in /sys/class/rtc/rtc0 /sys/class/rtc/rtc1; do
         name="$(cat "$rtc/name" 2>/dev/null)"
@@ -850,9 +971,12 @@ suspend_rtc() {
     fi
     armed="$(cat "$RTC_WAKEALARM" 2>/dev/null)"
     log "suspend_rtc: base=$base wakealarm=$wake_ts (tra $seconds s), riletto=${armed:-vuoto}"
-    if [ -z "$armed" ]; then
+    if [ -z "$armed" ] && [ "${rtc_readback_warned:-0}" -eq 0 ]; then
         # `pmic_rtc` non supporta la rilettura: la scrittura non da errore ma `cat` torna vuoto.
         # Si prova comunque, perche' e' l'unico modo di sapere se l'allarme e' stato armato.
+        # La riga si scrive UNA volta per esecuzione: ripeterla a ogni giro consumava il log
+        # troncato a 2000 righe (una riga al minuto, cioe' ~4 h di storia in meno).
+        rtc_readback_warned=1
         log "suspend_rtc: rilettura non supportata dal driver, provo comunque la sospensione"
     fi
     log "suspend_rtc: sospensione..."
@@ -874,6 +998,9 @@ suspend_rtc() {
     else
         last_suspend_aborted=0
     fi
+    # Da qui in poi siamo svegli senza allarme: se `powerd` decide di sospendere (lo fa da solo dopo
+    # ~600 s di inattivita', senza armare niente) questa e' la sola cosa che ci riporta su.
+    arm_fallback
     return 0
 }
 

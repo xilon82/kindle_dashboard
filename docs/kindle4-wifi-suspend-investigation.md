@@ -323,6 +323,57 @@ dichiararla risolta: **24 h con zero `sospensione abortita` e zero `giro senza a
 aperta la traccia USB: `G:\DONT_HALT_ON_REPAIR` è stato creato 4 s prima della sospensione fatale, quindi i
 cicli si provano con il caricatore e la USB staccata.
 
+**Sesta puntata: il sonno che non armavamo noi.** Il 2026-12-03 il pannello si è fermato tre volte e ogni
+volta si è ripreso **premendo una volta il tasto accensione**, con il **salvaschermo** a schermo:
+
+```
+2026-12-03T13:26:03 suspend_rtc: risvegliato dopo 91s (richiesti 90s) rc=0 uptime=6708.03
+2026-12-03T14:36:40 panel: giro senza aggiornamento (radio giu',  wlan0=down/0)     <- 4237 s dopo
+2026-12-03T16:57:02 panel: riprovo tra 15 s                                        <- poi 2440 s di silenzio
+2026-12-03T17:37:42 suspend_rtc: base=120085 wakealarm=120175 (tra 90 s)           <- a metà funzione
+2026-12-03T18:57:33 suspend_rtc: risvegliato dopo 91s (richiesti 90s) rc=0 uptime=8854.90
+2026-12-03T19:42:26 === inventario ===                                             <- 2693 s dopo
+```
+
+Il ciclo non era morto (pid vivo, `kill -0` positivo, `loop: fermato (pid 2019)` alle 19:42:35) e non mancava
+un allarme: mancava la riga che dice *chi* dorme. La risposta è in `dmesg`:
+
+```
+PM: suspend of devices complete after 531.285 msecs
+PM: resume of devices complete after 1136.953 msecs
+Battery: Resume - TimeSuspended(secs)=4213, …
+```
+
+`4213 s` e `2678 s` coincidono al secondo con due dei tre buchi: il device era **dormiente**, non appeso, e
+nessuna riga `suspend_rtc` aveva armato quel sonno. Dopo il risveglio `powerd_test -s` dice
+`Powerd state: Active | Remaining time in this state: 599.234 | defer_suspend:0 | prevent_screen_saver:0`: il
+conto alla rovescia di `powerd` era appena ripartito, cioè quel passaggio era suo. `powerd` conta la
+**inattività dell'utente** (non la nostra attività), e quando scade entra in `Screen Saver` → `Ready to
+suspend` → standby **senza allarme RTC**: l'unica sveglia resta il tasto. In più, in `Ready to suspend` il
+Wi-Fi non passa più traffico — ed è per questo che i tre episodi cominciano tutti con
+`download fallito ( wlan0=down/0)` e con `suspend_preflight: link giu' … sospendo comunque`: la quinta
+puntata attribuiva quel sintomo solo alla ricarica del firmware ar6k, mentre qui la causa è a monte.
+
+Difese, tutte nel codice e tutte senza LIPC nel percorso del ciclo:
+
+1. `preventScreenSaver=1` all'avvio del ciclo, `0` allo stop, **fire-and-forget**
+   (`( keep_awake ) >/dev/null 2>&1 &`): con quella proprietà `powerd` registra *«Prevent screen saver set.
+   Ignoring power button»* e **non sospende**. Niente `wait`, perché in D state un processo non muore con
+   `kill -9` (regole 32-34).
+2. `arm_fallback`: 120 s dopo **ogni** risveglio `rtc1/wakealarm` viene ri-armato, così qualunque sonno non
+   nostro rientra entro due minuti invece che entro ore; la sospensione successiva lo sostituisce col valore
+   giusto.
+3. `sonno non armato dal ciclo di Ns`: il ciclo misura parete − `/proc/uptime`, che sul K4 **non** conta il
+   tempo sospeso (104 s di parete contro 15 s di uptime fra due risvegli). È la riga che avrebbe risparmiato
+   un pomeriggio.
+4. `loop_running` verifica `/proc/<pid>/cmdline` e non solo `kill -0`: con un pid riusato `stop` uccide un
+   innocente e `start_cycle` risponde «gia' in esecuzione» a un ciclo che non c'è.
+
+Resta aperta una domanda: nella puntata delle 16:57 mancano cinque righe che il ciclo avrebbe dovuto scrivere
+fra il terzo `download fallito` e il `base=` (una scrittura persa su `mmcblk0`, lo stesso controller `mmc0`
+dell'ar6k SDIO?). Ora il fenomeno è misurabile senza quelle righe, perché l'allarme di fallback e la riga del
+sonno nascosto non dipendono da cosa è riuscito a finire su disco.
+
 ## Vincoli di sicurezza
 
 - **Nessun comando** che spegne Wi-Fi, sospende o riavvia senza tua approvazione esplicita.

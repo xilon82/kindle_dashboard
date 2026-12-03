@@ -276,6 +276,25 @@ Errori realmente accaduti qui, da non ripetere:
     si provano **con il caricatore e la USB staccata**: il 2026-12-02 un `DONT_HALT_ON_REPAIR` creato 4 s
     prima della sospensione fatale dice che un evento USB/framework c'era.
 
+36. **Un buco nel log senza `sospensione...` non e' il ciclo appeso: e' `powerd` che addormenta il
+    device, e il salvaschermo a schermo lo dice.** Il 2026-12-03 tre buchi (13:26->14:36, 16:57->17:37,
+    18:57->19:42) sembravano un ciclo bloccato: il processo era vivo, `kill -0` positivo, e si rientrava
+    **premendo una volta il tasto accensione**, con il salvaschermo a schermo. La prova era in `dmesg`:
+    `Battery: Resume - TimeSuspended(secs)=4213` e `2678`, cioe' il device era **dormiente** per tutto il
+    buco, e nessuna riga `suspend_rtc` lo aveva armato. A sospendere era `powerd`, che dopo ~600 s di
+    inattivita' entra in `Ready to suspend` e dorme **senza allarme RTC**; in quello stato il Wi-Fi non
+    passa piu' traffico, ed e' per questo che i tre episodi sono cominciati con
+    `download fallito ( wlan0=down/0)` — la regola 31 lo attribuiva alla ricarica del firmware ar6k, ma
+    quella e' una **seconda** causa dello stesso sintomo. Difese: (a) `preventScreenSaver=1` fa
+    *ignorare* a `powerd` la propria richiesta di sospensione ("Prevent screen saver set. Ignoring power
+    button"), impostata dal ciclo all'avvio e azzerata allo stop, in **fire-and-forget**
+    (`( keep_awake ) >/dev/null 2>&1 &`, senza `wait`: `lipc` puo' restare in D state, regole 32-34);
+    (b) `arm_fallback` ri-arma l'RTC a 120 s dopo **ogni** risveglio, cosi' qualunque sonno non nostro
+    rientra entro due minuti invece che entro ore; (c) il ciclo misura il sonno nascosto con parete meno
+    `/proc/uptime` — che sul K4 **non** conta il tempo sospeso — e scrive `sonno non armato dal ciclo`.
+    Corollario: un pid file non basta, `/proc/<pid>/cmdline` deve dire `dashboard.sh`, altrimenti `stop`
+    uccide un innocente e `start_cycle` risponde "gia' in esecuzione" a un ciclo che non c'e'.
+
 ## §Workflow
 
 - Gate obbligatorio prima del commit: `python -m ruff check .` **e** `python -m pytest -q`, verdi.
