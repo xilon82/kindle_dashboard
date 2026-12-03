@@ -45,9 +45,14 @@ config.toml -> collect() -> PanelData -> render_panel() -> PNG / HTTP
    `timezone_utils.zone()`.
 4. **L'ora mostrata è quella del PC** (baked nel PNG): il clock del Kindle non viene mai letto.
 5. **Il renderer produce un'immagine "L"** alla risoluzione richiesta e non ridimensiona: il device
-   non deve scalare nulla. Il server usa `panel.width/height` (600x720, la tela del browser) e accetta
-   `?h=800` (200-1600, validato) per il client nativo, che deve coprire il framebuffer 600x800:
-   con 720 gli ultimi 80 px restano quelli di KUAL (verificato sul device).
+   non deve scalare nulla. Il server usa `panel.width/height`, che è la tela del framebuffer
+   (600x800) **per tutti**: browser e device ricevono la stessa immagine e il browser la scala via
+   CSS, così l'anteprima non può nascondere un troncamento che il device mostra. `?h=` (200-1600,
+   validato) resta per client con altre altezze, e `?h=720` per il browser del K4, che non supporta
+   `max-height:100vh` e a 800 lascerebbe gli ultimi 80 px (treni e footer) sotto la barra.
+   Corollario imparato il 2026-12-03: **il font scala con l'altezza ma la larghezza no**, quindi due
+   altezze diverse non sono due rese equivalenti — a 720 la stessa riga aveva ~11% di spazio in più e
+   la direzione del vento entrava dove a 800 cadeva.
 6. **Le larghezze di colonna si misurano con `font.getlength`**, mai con pixel fissi.
 7. **L'intervallo di aggiornamento si calcola solo in `schedule.py`**: fascia corrente e clamp al
    prossimo cambio. Server e renderer leggono quel risultato, non lo ricalcolano. La stessa regola
@@ -339,10 +344,13 @@ attribuiva solo all'ar6k. Difese: `preventScreenSaver=1` (che fa *ignorare* a `p
 «Prevent screen saver set. Ignoring power button») impostato dal ciclo in fire-and-forget, l'allarme di
 fallback ri-armato a 120 s dopo ogni risveglio, e la riga `sonno non armato dal ciclo` misurata come parete
 meno `/proc/uptime`. Criterio di accettazione: 24 h senza `sonno non armato dal ciclo` e senza buchi
-maggiori di `wait_s + 200 s`.
+maggiori di `wait_s + 200 s`. Verificato il 2026-12-03 con `cycle 3`: `preventScreenSaver=1 -> ok` (la forma
+senza `-i` è quella accettata) e tre sospensioni da **91/91/90 s** su 90 richiesti, cioè la proprietà ferma
+`powerd` ma **non** il nostro `echo mem`. Il primo tentativo (20:16) era fallito per un bug di `lipc_set` che
+non passava il valore a `lipc-set-prop`: `rc=1` senza messaggio sembrava un demone muto.
 
 Conseguenza di progetto: **il ciclo nativo è la visualizzazione predefinita** e il browser è il ripiego
-(`/panel.html` con meta refresh, tela 600x720). La voce **Avvia pannello (ciclo RTC)** è la prima del
+(`/panel.html` con meta refresh, tela 600x800 come il device). La voce **Avvia pannello (ciclo RTC)** è la prima del
 menu, **Ferma ciclo** la seconda; sotto stanno le voci diagnostiche (`Verifica server`, `Diagnostica`,
 `Inventario`, `Test immagini (eips)`, `Mostra panel.png`), che usano `eips` con immagini **8 bit** senza
 fermare il framework. Le voci Wi-Fi e RTC cambiano lo stato del device, e solo su scelta esplicita dal

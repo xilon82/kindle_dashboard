@@ -294,6 +294,29 @@ Errori realmente accaduti qui, da non ripetere:
     `/proc/uptime` — che sul K4 **non** conta il tempo sospeso — e scrive `sonno non armato dal ciclo`.
     Corollario: un pid file non basta, `/proc/<pid>/cmdline` deve dire `dashboard.sh`, altrimenti `stop`
     uccide un innocente e `start_cycle` risponde "gia' in esecuzione" a un ciclo che non c'e'.
+    Secondo corollario, pagato il 2026-12-03: **una funzione che scrive una proprieta' deve passare il
+    valore** (`lipc_set` usava solo servizio e proprieta', quindi ogni scrittura Int rispondeva `rc=1` e il
+    fallimento sembrava del demone) e **`rc=1` senza il messaggio del binario non e' una diagnosi**: il
+    testo che `lipc-set-prop` scrive in `/tmp/lipc.out` va nella stessa riga di log. Verificato con
+    `cycle 3` dopo il fix: `preventScreenSaver=1 -> ok` e tre sospensioni da 91/91/90 s (richiesti 90),
+    cioe' la proprieta' ferma `powerd` ma **non** il nostro `echo mem`.
+
+37. **Due altezze non sono due rese equivalenti, e un evento «tutto il giorno» si confronta per data.**
+    Il 2026-12-03 sono emersi due difetti dello stesso pannello. (a) La striscia delle previsioni
+    mostrava la direzione del vento nel browser (600x720) e **non** sul device (600x800):
+    `_build_style` scala font e pixel con `height/800` ma **non la larghezza**, quindi a 720 i caratteri
+    sono il 10% piu' piccoli nella stessa colonna da 556 px e l'anteprima ha ~11% di spazio in piu' —
+    cioe' nasconde esattamente i troncamenti che il device mostra. Morale: **la tela e' una sola**
+    (600x800, il framebuffer) e il browser la scala via CSS; se serve un'altra altezza, il difetto si
+    misura *li'*, non si deduce dall'anteprima. Il rimedio locale e' stringere il gap della sola
+    striscia (`_FORECAST_GAP_PX`, 3 px) e scrivere i nodi attaccati (`21kn`), con misura e disegno che
+    ricevono lo **stesso** gap: `_fit_inline` con un valore e `_draw_inline` con un altro facevano
+    sbordare la riga. (b) Gli eventi all-day **del giorno stesso** non comparivano: la finestra del
+    calendario parte da «adesso» (`collect` passa `moment`) e un `VALUE=DATE` comincia a mezzanotte,
+    quindi usciva dalla finestra alle 00:01. Ora per gli all-day si confronta la **data**
+    (`calendar._in_window`), per gli eventi con orario resta l'istante. Il test che mancava e' quello
+    del caso «oggi»: quello esistente partiva da un istante in cui l'all-day era ancora nel futuro,
+    quindi passava senza esercitare niente — un test va scritto sul caso limite, non su quello comodo.
 
 ## §Workflow
 

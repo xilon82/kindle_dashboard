@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 import pytest
 
@@ -54,6 +54,51 @@ def test_moved_occurrence_replaces_original_and_cancelled_is_dropped(read_fixtur
 
     # L'occorrenza del 02/11 è stata spostata al 04/11, l'evento annullato non compare.
     assert [event.summary for event in events] == ["Standup UTC"]
+
+
+def test_all_day_event_of_today_survives_a_window_started_later(read_fixture, rome):
+    """Il pannello passa `start=adesso`, ma un evento «tutto il giorno» comincia a mezzanotte: con il
+    confronto a istanti spariva dalle 00:01 in poi, cioè proprio nel giorno in cui serve (visto sul
+    pannello il 2026-12-03). Nel fixture l'evento all-day è il 01/11 e gli altri test partono dal
+    31/10 17:00, quando è ancora nel futuro: il caso «oggi» non era coperto.
+    """
+    start = datetime(2026, 11, 1, 17, 0, tzinfo=rome)
+
+    events = window(read_fixture, rome, start, days=7)
+
+    assert "Ponte di Ognissanti" in [event.summary for event in events]
+
+
+def test_all_day_event_of_yesterday_stays_out(read_fixture, rome):
+    """La regola per data non deve riaprire il passato: l'all-day di ieri resta fuori finestra."""
+    start = datetime(2026, 11, 2, 9, 0, tzinfo=rome)
+
+    events = window(read_fixture, rome, start, days=7)
+
+    assert "Ponte di Ognissanti" not in [event.summary for event in events]
+
+
+def test_recurring_all_day_event_of_today_is_included(rome):
+    """Stessa regola sulle ricorrenze: il candidato all-day di oggi entra anche a finestra iniziata."""
+    text = "\r\n".join(
+        [
+            "BEGIN:VCALENDAR",
+            "BEGIN:VEVENT",
+            "DTSTART;VALUE=DATE:20261103",
+            "SUMMARY:Raccolta",
+            "RRULE:FREQ=DAILY;COUNT=1",
+            "UID:evt-allday-recurring",
+            "END:VEVENT",
+            "END:VCALENDAR",
+        ]
+    )
+    start = datetime(2026, 11, 3, 12, 30, tzinfo=rome)
+
+    events = calendar.parse_events(text, start=start, end=start + timedelta(days=1), tz=rome, limit=5)
+
+    assert [event.summary for event in events] == ["Raccolta"]
+    assert events[0].start.date() == date(2026, 11, 3)
+    assert events[0].all_day is True
 
 
 def test_limit_is_respected(read_fixture, rome):

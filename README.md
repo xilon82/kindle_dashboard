@@ -56,7 +56,7 @@ fallire l'avvio con un messaggio che indica la sezione giusta, invece di essere 
 
 | Sezione | Chiave | Default | Significato |
 |---|---|---|---|
-| `panel` | `width` / `height` | 600 / 720 | risoluzione del PNG: lo schermo del Kindle è 600x800, ma nel browser la barra degli indirizzi ne toglie ~70 |
+| `panel` | `width` / `height` | 600 / 800 | risoluzione del PNG: è la tela del framebuffer del Kindle 4, la stessa per browser e device (il browser la scala via CSS; `?h=720` serve al browser del K4, che non supporta `max-height:100vh`) |
 | `panel` | `refresh_seconds` | 90 | ogni quanto la pagina si ricarica: il PNG è ridisegnato a ogni richiesta, quindi l'orologio resta preciso |
 | `location` | `name`, `latitude`, `longitude` | — | posizione per il meteo (assente = niente meteo) |
 | `weather` | `days` | 3 | giorni di previsione disegnati (max 7); il vento è in **nodi** |
@@ -235,8 +235,10 @@ La pagina mostra il PNG e si **ricarica da sola** ogni `refresh_seconds`, e a og
 pannello viene **ridisegnato con l'ora corrente** e i dati raccolti in quel momento: non c'è un TTL
 separato, quindi orologio e dati non possono disallinearsi. Non serve installare nulla sul device e
 non si tocca il framework: l'unità USB resta disponibile, il Kindle si comporta normalmente e per
-fermare il pannello basta uscire dal browser. La tela servita qui è **600x720** (la barra degli
-indirizzi toglie ~70 px).
+fermare il pannello basta uscire dal browser. La tela servita qui è **600x800**, la stessa che il
+device disegna con `eips`: quello che vedi nel browser è quello che vede il Kindle, troncamenti
+compresi (il browser la scala con `max-height:100vh`; sul browser del K4, che non la supporta, chiedi
+`/panel.png?h=720`).
 
 Di notte (finestra `[schedule]`, default **23:00–06:30**) la pagina si ricarica ogni
 `night_refresh_seconds` e al posto dell'ora compare **`NOTTE`**: l'ora sarebbe vecchia fino a un'ora,

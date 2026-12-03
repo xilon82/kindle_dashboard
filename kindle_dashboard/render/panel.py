@@ -64,6 +64,11 @@ _STATUS_BOTTOM_PX = 30
 _SEA_ROW_TOP_PX = 34
 _FORECAST_ROW_PX = 54
 _FORECAST_ROW_SEA_PX = 58
+# Gap stretto **solo** nella striscia: quella riga porta cinque pezzi più la sigla della direzione,
+# che è l'unico `required=False` e quindi cade per prima. A 600x800 con il gap da 6 px
+# «F5 · 2.6m · 21 kn · NNO» misurava 191 px su 179 disponibili e la sigla spariva, mentre a 720
+# entrava: due rese con spazio diverso, e il device è quello che conta (2026-12-03).
+_FORECAST_GAP_PX = 3
 # Spazio fra le due colonne dell'agenda e quota lasciata al calendario eventi: la differenziata
 # deve contenere "DIFFERENZIATA · agg. HH:MM", gli eventi hanno bisogno di più caratteri.
 _COLUMN_GUTTER_PX = 16
@@ -170,9 +175,15 @@ def _draw_inline(
     *,
     font: Font,
     icon_size: int,
+    gap: int | None = None,
 ) -> int:
-    """Disegna i pezzi da sinistra a destra e restituisce la larghezza occupata."""
-    gap = style.px(_INLINE_GAP_PX)
+    """Disegna i pezzi da sinistra a destra e restituisce la larghezza occupata.
+
+    ``gap`` è un parametro perché misura e disegno devono usare lo **stesso** spazio fra i pezzi: la
+    striscia delle previsioni lo stringe (`_FORECAST_GAP_PX`) e senza questo la riga sarebbe misurata
+    con un valore e disegnata con un altro, uscendo dalla colonna.
+    """
+    gap = style.px(_INLINE_GAP_PX) if gap is None else gap
     x = left
     icon_y = _icon_top(font, top, icon_size)
     for index, segment in enumerate(segments):
@@ -479,7 +490,9 @@ def _sea_day_segments(
     """Riga sotto la previsione: forza Douglas, altezza d'onda, vento in nodi e direzione.
 
     La forza ("F3", 15 px) al posto delle parole ("poco mosso", 75 px) è ciò che fa entrare
-    altezza e direzione nella colonna da 185 px. La direzione è l'unico pezzo che può cedere.
+    altezza e direzione nella colonna da 185 px, e per la stessa ragione i nodi si scrivono
+    attaccati ("21kn", 3 px risparmiati). La direzione resta l'unico pezzo che può cedere, ma è
+    l'ultimo che si tocca: vedi `_FORECAST_GAP_PX`.
     """
     height = day.wave_height_max
     segments = [
@@ -488,7 +501,7 @@ def _sea_day_segments(
         _text(marine_source.height_label(height)),
     ]
     if wind_kn is not None:
-        segments += [_icon("wind"), _text(f"{wind_kn:.0f} kn")]
+        segments += [_icon("wind"), _text(f"{wind_kn:.0f}kn")]
         cardinal = compass(wind_direction)
         if cardinal:
             segments.append(_text(cardinal, required=False))
@@ -532,13 +545,14 @@ def _draw_forecast(draw: ImageDraw.ImageDraw, style: _Style, data: PanelData, y:
                     _sea_day_segments(sea_day, forecast.wind_kn, forecast.wind_direction),
                     style.small_font,
                     sea_icon,
-                    style.px(_INLINE_GAP_PX),
-                    column_width - style.px(6),
+                    style.px(_FORECAST_GAP_PX),
+                    column_width - style.px(2),
                 ),
                 left,
                 y + style.px(_SEA_ROW_TOP_PX),
                 font=style.small_font,
                 icon_size=sea_icon,
+                gap=style.px(_FORECAST_GAP_PX),
             )
     return y + style.px(_FORECAST_ROW_SEA_PX if sea_by_day else _FORECAST_ROW_PX)
 

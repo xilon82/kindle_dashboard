@@ -23,15 +23,15 @@ un interprete Python, e compilare Pillow per ARM con le dipendenze dell'epoca è
 PC (Windows, sempre accesso)                    Kindle (thin client)
 raccolta dati → rendering PNG ───────┬─────────▶ ciclo KUAL: wget → eips → sospensione RTC
 servito via HTTP sulla LAN           │           (600x800, visualizzazione predefinita)
-                                     └─────────▶ browser con meta refresh (ripiego, 600x720)
+                                     └─────────▶ browser con meta refresh (ripiego, stessa immagine)
 ```
 
 Conseguenze di progetto:
 
 - tutta la logica sta sul PC, in Python 3.11+ con **sole dipendenze `pillow` e `tzdata`**;
-- il PNG è prodotto **alla risoluzione richiesta**: 600x800 per il ciclo nativo (`/panel.png?h=800`,
-  il framebuffer intero) e 600x720 per il browser, dove la barra degli indirizzi ne toglie ~70. Il
-  device non ridimensiona, non impagina, non interpreta CSS oltre il minimo;
+- il PNG è prodotto **alla risoluzione richiesta** e per impostazione predefinita è **600x800**, la
+  tela del framebuffer: la stessa immagine va al ciclo nativo (`/panel.png?h=800`) e al browser, che la
+  scala via CSS. Il device non ridimensiona, non impagina, non interpreta CSS oltre il minimo;
 - il ciclo nativo prende la cadenza da `/next` e sospende il device con l'allarme RTC; il browser usa
   un `<meta http-equiv="refresh">`, una tecnologia del 1996 ma l'unica che il suo motore capisce in
   modo affidabile.
@@ -233,7 +233,12 @@ Due dettagli che sembrano cavilli e non lo sono:
 - **accoppiamento per data, non per indice**: la striscia delle previsioni prende il mare da
   `{day: SeaDay}`; se un giorno manca, le colonne non si spostano;
 - **la sezione spenta non produce errore** (`Sync()` vuoto), così il renderer distingue "non
-  configurata" da "configurata ma caduta" e scrive `mare n.d.` solo nel secondo caso.
+  configurata" da "configurata ma caduta" e scrive `mare n.d.` solo nel secondo caso;
+- **la riga della striscia ha il gap più stretto** (`_FORECAST_GAP_PX`, 3 px contro 6) e i nodi
+  attaccati («21kn»): in una colonna da 185 px la direzione del vento è l'unico pezzo che può cedere,
+  e con il gap grande «F5 · 2.6m · 21 kn · NNO» misurava 191 px su 179 a 600×800 — la sigla spariva —
+  mentre a 600×720 entrava. Misura e disegno ricevono lo **stesso** gap, altrimenti la riga viene
+  misurata con un valore e disegnata con un altro.
 
 ### 4.4 Treni — Transitous/MOTIS (`sources/trains.py`)
 
@@ -281,7 +286,12 @@ dipendenze, solo un file di testo con le regole RFC 5545. Il parser è scritto a
 - **`EXDATE`** (occorrenze cancellate), **`RECURRENCE-ID`** (occorrenza spostata: sostituisce
   l'originale invece di duplicarla), **`STATUS:CANCELLED`**;
 - `TZID` sconosciuto → si ricade sul fuso del pannello: meglio un orario approssimato che una
-  sezione vuota.
+  sezione vuota;
+- **gli eventi «tutto il giorno» si selezionano per data, non per istante**: la finestra parte da
+  «adesso» (`collect` passa `moment`), quindi un all-day che comincia a mezzanotte sarebbe fuori
+  finestra dalle 00:01 — cioè proprio il giorno in cui serve (visto il 2026-12-03: l'evento di oggi
+  spariva, quello di domani si vedeva). Gli eventi con orario tengono il confronto a istanti: il
+  pannello mostra quello che viene, non quello che è già finito.
 
 **Seconda trappola**: se in `ics_url` finisce la pagina **embed** di Google
 (`/calendar/embed?src=…`, quella degli iframe) si ottiene `HTTP 401` e HTML, non un ICS. Il codice la
@@ -319,11 +329,12 @@ mentre una richiesta scrive.
 
 `Image.new("L", size, "white")`: **scala di grigi 8 bit**, non "1" (bianco/nero puro). I pannelli
 e-ink mostrano ~16 livelli, quindi l'antialiasing del testo resta leggibile senza dithering. Il
-renderer **non ridimensiona**: la tela è quella richiesta. Per il browser è **600×720**, perché la
-barra degli indirizzi "mangia" ~70 px; per il ciclo nativo è **600×800**, il framebuffer intero
-(`/panel.png?h=800`, altezza validata fra 200 e 1600). Con 720 il device lasciava visibili gli ultimi
-80 px di KUAL («pagina 1 di 2»), ed è il motivo per cui il parametro esiste. Il server prende la
-larghezza da `panel.width` e l'altezza da `?h=` quando è valida, altrimenti da `panel.height`.
+renderer **non ridimensiona**: la tela è quella richiesta, e per impostazione predefinita è **600×800**,
+il framebuffer intero, per tutti i client (`/panel.png?h=800` per il ciclo nativo, che altrimenti
+lascerebbe visibili gli ultimi 80 px di KUAL, «pagina 1 di 2»). Il browser riceve la stessa immagine e
+la scala con `max-height:100vh`: così quello che si vede in anteprima è quello che vede il Kindle.
+Il server prende la larghezza da `panel.width` e l'altezza da `?h=` quando è valida, altrimenti da
+`panel.height`.
 
 Tutte le misure derivano da un solo fattore:
 
@@ -335,6 +346,13 @@ style.px(44)  → round(44 * scale)
 Cambiando la risoluzione in configurazione il layout si adatta senza toccare le costanti. Dettaglio:
 `DEFAULT_SIZE = (600, 800)` in `render/panel.py` è solo il default della funzione; CLI e server
 passano le dimensioni richieste, e il server può sostituire l'altezza con un `?h=` valido.
+
+**Il tranello che è costato un'indagine (2026-12-03):** il fattore scala i font e i pixel, ma **non la
+larghezza**, che dipende solo da `width`. Quindi due altezze diverse non sono due rese equivalenti: a
+600×720 i caratteri sono il 10% più piccoli nella stessa colonna da 556 px, cioè l'anteprima aveva
+~11% di spazio in più e mostrava la direzione del vento nella striscia delle previsioni dove il device
+(600×800) la perdeva. Morale: una sola tela e una sola tipografia per giudicare il pannello; se serve
+un'altezza diversa, il difetto va misurato lì, non dedotto dall'anteprima.
 
 ### 5.2 Font
 
@@ -825,6 +843,8 @@ subito (era già successo). Il totale lo stampa `python -m pytest -q`.
 | Sul device restano scoperti gli ultimi 80 px (si legge «pagina 1 di 2» di KUAL) | il ciclo chiedeva la tela del browser, 600x720 | `/panel.png?h=800`, altezza validata (200-1600) |
 | Il container continua a disegnare col font vecchio | immagine ricostruita ma container creato prima | `docker rm -f kindle-dashboard` + `docker compose up -d` |
 | L'anteprima sul PC è integra, il PNG del container tronca | PC e container misuravano font diversi (Segoe UI vs Liberation) | TTF `LiberationSans-*` spedito nel pacchetto e primo candidato di `load()` |
+| Nella striscia delle previsioni la direzione del vento c'è nel browser e non sul device | il fattore di scala dipende dall'altezza ma non dalla larghezza: a 600×720 la riga aveva ~11% di spazio in più | `_FORECAST_GAP_PX` (3 px), nodi attaccati («21kn») e una sola tela 600×800 per tutti, scalata dal browser |
+| Un evento «tutto il giorno» di oggi non compare nel calendario | la finestra parte da «adesso» e un all-day comincia a mezzanotte: fuori finestra dalle 00:01 | `_in_window`: per gli all-day si confronta la **data**, per gli eventi con orario resta l'istante |
 | Schermo bianco + USB sparita + riavvio | framework fermato = niente modalità archivio | non fermare il framework |
 | "Dashboard" invisibile in KUAL | `config.xml` senza `<menus>` | blocco `<menus>` |
 | "già in esecuzione" e nulla parte | `dashboard.pid` orfano | liveness con `kill -0` |

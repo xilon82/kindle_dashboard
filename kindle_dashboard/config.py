@@ -21,7 +21,7 @@ ICS_URL_ENV = "KDASH_ICS_URL"
 @dataclass(frozen=True)
 class PanelConfig:
     width: int = 600
-    height: int = 720
+    height: int = 800
     refresh_seconds: int = 90
 
 
@@ -212,7 +212,7 @@ def load_config(path: Path | str = LOCAL_CONFIG_FILENAME) -> Config:
 
     panel_config = PanelConfig(
         width=_int(panel, "width", 600, where="panel", minimum=200),
-        height=_int(panel, "height", 720, where="panel", minimum=200),
+        height=_int(panel, "height", 800, where="panel", minimum=200),
         refresh_seconds=_int(panel, "refresh_seconds", 90, where="panel", minimum=30),
     )
     night_start = _clock(schedule_table, "night_start", time(23, 0), where="schedule")

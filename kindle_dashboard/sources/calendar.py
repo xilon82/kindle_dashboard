@@ -72,12 +72,29 @@ def parse_events(
             collected.append(_to_event(event, occurrence, tz))
 
     for override in overrides.values():
-        if override.cancelled or not start <= override.start < end:
+        if override.cancelled or not _in_window(override, override.start, start, end):
             continue
         collected.append(_to_event(override, override.start, tz))
 
     collected.sort(key=lambda item: item.start)
     return tuple(collected[:limit])
+
+
+def _in_window(
+    event: _RawEvent, occurrence: datetime, window_start: datetime, window_end: datetime
+) -> bool:
+    """L'evento cade nella finestra? Per un «tutto il giorno» si confronta la **data**.
+
+    ``collect`` passa ``start=adesso`` e un evento all-day comincia a mezzanotte: con il confronto a
+    istanti spariva dalle 00:01 in poi, cioè proprio nel giorno in cui serve (visto sul pannello il
+    2026-12-03: «Ponte di Ognissanti» c'era con la finestra dalla mezzanotte e non con quella dalle
+    17:00). Il limite superiore resta l'istante, così un evento del giorno dopo l'ultimo della
+    finestra non entra; gli eventi **con orario** tengono il confronto a istanti, perché il pannello
+    mostra quello che viene, non quello che è già finito.
+    """
+    if event.all_day:
+        return occurrence < window_end and occurrence.date() >= window_start.date()
+    return window_start <= occurrence < window_end
 
 
 def _to_event(event: _RawEvent, occurrence: datetime, tz: ZoneInfo) -> CalEvent:
@@ -92,7 +109,7 @@ def _to_event(event: _RawEvent, occurrence: datetime, tz: ZoneInfo) -> CalEvent:
 def _expand(event: _RawEvent, window_start: datetime, window_end: datetime) -> Iterator[datetime]:
     rule = _parse_rule(event.rrule)
     if not rule:
-        if window_start <= event.start < window_end:
+        if _in_window(event, event.start, window_start, window_end):
             yield event.start
         return
 
@@ -121,7 +138,7 @@ def _expand(event: _RawEvent, window_start: datetime, window_end: datetime) -> I
         produced += 1
         if candidate >= window_end:
             return
-        if candidate >= window_start:
+        if _in_window(event, candidate, window_start, window_end):
             yield candidate
 
 

@@ -12,11 +12,12 @@
 # e la stazione da cui parti. Resta fuori dal repo, e qui sotto i valori sono di fantasia.
 
 [panel]
-# Risoluzione del Kindle 4/Touch: lo schermo è 600x800, ma l'altezza è 720 perché nel browser la
-# barra degli indirizzi ne toglie ~70 e `max-height:100vh` non è supportato: così il PNG entra
-# intero. Su un altro device prova anche (600, 800).
+# Risoluzione del Kindle 4/Touch: lo schermo è 600x800 ed è la tela che il device disegna con `eips`.
+# Il browser riceve **la stessa immagine** e la scala via CSS (`max-height:100vh`): così l'anteprima
+# mostra esattamente ciò che vede il Kindle, troncamenti compresi. Il browser del K4 non supporta
+# quella proprietà: lì chiedi `?h=720`, altrimenti gli ultimi 80 px vanno sotto la barra.
 width = 600
-height = 720
+height = 800
 # Ricarica della pagina: il PNG è ridisegnato a ogni richiesta, quindi l'orologio resta preciso
 # anche se meteo, calendario e treni hanno un intervallo di aggiornamento più lungo.
 refresh_seconds = 90

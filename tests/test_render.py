@@ -33,10 +33,12 @@ from kindle_dashboard.render.layout import (
 )
 from kindle_dashboard.render.panel import (
     _CALENDAR_ROW_PX,
+    _FORECAST_GAP_PX,
     _TITLE_ROW_PX,
     _build_style,
     _clock_label,
     _draw_events,
+    _event_when,
     _fit_inline,
     _icon_top,
     _inline_width,
@@ -577,7 +579,9 @@ def test_sea_day_row_uses_the_douglas_force():
 
     # 1.3 m è "molto mosso" (F4): la fascia va da 1.25 a 2.50 m.
     assert segments[0].icon == "sea_rough"
-    assert [segment.text for segment in segments if segment.text] == ["F4", "1.3m", "17 kn", "NNE"]
+    # Nodi attaccati: nella colonna da 185 px quei 3 px sono la differenza fra mostrare la sigla
+    # della direzione e perderla (`_FORECAST_GAP_PX`).
+    assert [segment.text for segment in segments if segment.text] == ["F4", "1.3m", "17kn", "NNE"]
     assert segments[-1].required is False
 
 
@@ -797,3 +801,27 @@ def test_agenda_does_not_lose_events_to_make_room_for_a_second_line():
     assert len(draw.whens(style)) == 3
     # Nessuna riga esce dal blocco: la seconda riga non sfonda `bottom`.
     assert max(y for _, y, _ in draw.calls) < bottom
+
+
+def test_forecast_strip_keeps_the_wind_direction_on_the_device():
+    """A 600x800 la colonna della striscia è 185 px con il font da 16: con il gap da 6 px e «21 kn»
+    la riga «F5 · 2.6m · 21 kn · NNO» misurava 191 px su 179 e la sigla cadeva (è l'unico pezzo
+    `required=False`), mentre a 600x720 — font 14 px — entrava. Due rese con spazio diverso
+    nascondevano il difetto, e il device è quello che conta (2026-12-03).
+    """
+    style = _build_style((600, 800), "", "")
+    day = SeaDay(day=date(2026, 12, 4), wave_height_max=2.6)
+    segments = _sea_day_segments(day, 21.0, 337.5)
+    gap = style.px(_FORECAST_GAP_PX)
+    budget = style.content_width / 3 - style.px(2)
+
+    assert _inline_width(segments, style.small_font, style.px(16), gap) <= budget
+    assert len(_fit_inline(segments, style.small_font, style.px(16), gap, budget)) == len(segments)
+
+
+def test_all_day_event_today_is_labelled_oggi():
+    """La selezione dell'evento è nel parser; qui si fissa l'etichetta che il pannello mostra."""
+    event = CalEvent(start=datetime(2026, 11, 3, 0, 0, tzinfo=TZ), summary="Ponte", all_day=True)
+
+    assert _event_when(event, date(2026, 11, 3)) == "OGGI"
+
