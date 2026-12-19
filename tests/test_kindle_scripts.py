@@ -252,7 +252,7 @@ def test_fetch_and_draw_never_wait_for_the_child() -> None:
     template = TEMPLATE.read_text(encoding="utf-8")
     assert "wait $fetch_pid" not in template and 'wait "$fetch_pid"' not in template
     assert 'wait "$draw_pid"' not in template
-    for body_name, marker in (("fetch_url", "fetch_done"), ("draw_panel", "draw_done")):
+    for body_name, marker in (("fetch_url", "fetch_done"), ("draw_file", "draw_done")):
         body = _function_body(template, body_name)
         assert marker in body, body_name
         assert ": >\"$" + marker + "\"" in body, f"{body_name}: il figlio deve scrivere la sentinella"
@@ -349,8 +349,15 @@ def test_a_sleep_we_did_not_ask_for_is_logged() -> None:
     assert 'hidden_slept="$(hidden_sleep "$awake_wall_start" "$awake_up_start")"' in cycle
     assert "sonno non armato dal ciclo" in cycle
     # Le due misure si prendono subito prima del download, non dopo: l'attesa del link e i tentativi
-    # sono tempo sveglio e non devono finire nel conto del sonno.
-    assert 'awake_up_start="$(uptime_seconds)"\n            update_panel' in cycle
+    # sono tempo sveglio e non devono finire nel conto del sonno. Dal 2026-12-19 fra la misura e il
+    # download c'e' il ramo della batteria critica, che salta `update_panel`: l'invariante resta
+    # "misura, poi download, poi disegno", non "riga adiacente".
+    assert cycle.index('awake_wall_start="$(date +%s)"') < cycle.index(
+        'awake_up_start="$(uptime_seconds)"'
+    )
+    after_measure = cycle[cycle.index('awake_up_start="$(uptime_seconds)"') :]
+    assert "update_panel" in after_measure
+    assert after_measure.index("update_panel") < after_measure.index("draw_panel")
 
 
 def test_loop_running_checks_the_identity_and_not_only_the_pid() -> None:
@@ -413,3 +420,100 @@ def test_inventory_answers_where_the_sleep_came_from() -> None:
     assert "wchan" in body
     assert "TimeSuspended" in body
 
+def test_a_sleep_is_refused_when_the_wireless_interface_has_vanished() -> None:
+    """2026-12-15 13:56 e 2026-12-19 09:47: l'ultimo stato scritto prima della morte e'
+    `nessuna-interfaccia`, cioe' `wlan0` sparita da sysfs (driver ar6k/MMC staccato), e in entrambi
+    i casi il ciclo ha dormito lo stesso con `sospendo comunque`. Con `wlan0=down/0` il resume e'
+    tornato 4 volte su 4, quindi solo l'ASSENZA deve bloccare la sospensione. L'helper sta anche in
+    `update_panel`, che cosi' non aspetta 20 s un link che non esiste.
+    """
+
+    template = TEMPLATE.read_text(encoding="utf-8")
+    guard = _function_body(template, "interfaces_present")
+    assert "/sys/class/net/*" in guard
+    # Glob senza corrispondenze: il percorso letterale non e' un'interfaccia.
+    assert '[ -e "$iface" ]' in guard
+    preflight = _function_body(template, "suspend_preflight")
+    assert "interfaces_present" in preflight
+    assert "nessuna interfaccia di rete" in preflight
+    # Prima di `wait_link`: con l'interfaccia assente non c'e' nessun link da aspettare.
+    assert preflight.index("interfaces_present") < preflight.index("wait_link")
+    assert "interfaces_present" in _function_body(template, "update_panel")
+
+
+def test_low_battery_slows_the_cycle_and_blocks_the_suspend() -> None:
+    """Il gauge del K4 si ferma a 0% e il device continua: nel log del 2026-12-19 ci sono 213
+    campioni a 0% in due giorni, e la radio e' sparita due minuti dopo un campione a 0%. Il campione va
+    quindi LETTO, non solo scritto: sotto `BATTERY_LOW` la cadenza non scende sotto 900 s, sotto
+    `BATTERY_CRITICAL` il giro non scarica, non sospende e mostra l'avviso a schermo.
+    """
+
+    template = TEMPLATE.read_text(encoding="utf-8")
+    for constant in (
+        "BATTERY_LOW=10",
+        "BATTERY_LOW_SECONDS=900",
+        "BATTERY_CRITICAL=2",
+        "BATTERY_CRITICAL_SECONDS=1800",
+    ):
+        assert constant in template, constant
+    battery = _function_body(template, "log_battery")
+    assert "battery_level" in battery and "battery_charging" in battery
+    assert "battery_state" in battery
+    # Una riga solo sulle transizioni: 144 campioni al giorno sarebbero rumore.
+    assert "batteria: stato" in battery
+    cycle = _function_body(template, "start_cycle")
+    # Campione preso all'avvio (prima finestra) e a fine giro.
+    assert cycle.count("log_battery") >= 2
+    assert "BATTERY_LOW_SECONDS" in cycle and "BATTERY_CRITICAL_SECONDS" in cycle
+    assert "batteria critica, niente sospensione" in cycle
+    assert "saltato (batteria critica)" in cycle
+    # Il ramo critico esce con `critical_wait` PRIMA del pre-flight: la sospensione non viene armata.
+    before_preflight = cycle.split("elif suspend_preflight")[0]
+    assert 'critical_wait "$wait_s"' in before_preflight
+    assert "suspend_rtc" not in before_preflight
+    # L'attesa a pezzi ricampiona la batteria: attaccare il caricatore riporta il pannello subito.
+    wait = _function_body(template, "critical_wait")
+    assert "sleep 60" in wait
+    assert "log_battery" in wait
+    assert "STOP_FILE" in wait
+
+
+def test_a_critical_battery_draws_the_warning_instead_of_the_panel() -> None:
+    """L'avviso e' un PNG generato con gli stessi TTF del pannello (`kindle/make_battery_panel.py`,
+    600x800 a 8 bit come vuole `eips`). Se il file non c'e' — deploy vecchio — il ciclo tiene
+    l'ultimo pannello e lo scrive nel log: un avviso mancante non deve ne' fermare il ciclo ne'
+    farlo sospendere.
+    """
+
+    template = TEMPLATE.read_text(encoding="utf-8")
+    assert 'BATTERY_IMAGE="$WORK_DIR/battery-low.png"' in template
+    draw = _function_body(template, "draw_battery_warning")
+    assert 'draw_file "$BATTERY_IMAGE"' in draw
+    assert 'assente' in draw
+    # `draw_panel` e `draw_battery_warning` passano dalla stessa sentinella, non da due copie.
+    assert 'draw_file "$WORK_DIR/panel.png"' in _function_body(template, "draw_panel")
+    assert "draw_battery_warning" in _function_body(template, "start_cycle")
+
+
+def test_the_log_is_trimmed_while_the_cycle_runs() -> None:
+    """`trim_log` girava solo all'avvio dello script: il ciclo avviato il 2026-12-15 e mai
+    interrotto ha portato `dashboard.log` a 14.841 righe (986 KB) invece delle 2000 promesse dal
+    commento, e la storia della batteria si e' allungata proprio mentre il file cresceva.
+    """
+
+    cycle = _function_body(TEMPLATE.read_text(encoding="utf-8"), "start_cycle")
+    assert "trim_log" in cycle
+    assert "rounds % 100" in cycle
+
+
+def test_deploy_generates_and_ships_the_battery_warning() -> None:
+    """L'avviso non e' versionato: lo genera `kindle/make_battery_panel.py` e `deploy.ps1` lo copia
+    accanto allo script. Senza questa copia il device avrebbe un ciclo pronto a mostrare un file che
+    non c'e' (e il log direbbe `avviso batteria: ... assente` a ogni giro).
+    """
+
+    generator = REPO_ROOT / "kindle" / "make_battery_panel.py"
+    assert generator.is_file()
+    deploy = DEPLOY.read_text(encoding="utf-8-sig")
+    assert "make_battery_panel.py" in deploy
+    assert "battery-low.png" in deploy

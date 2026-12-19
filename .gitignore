@@ -14,6 +14,9 @@ preview.png
 preview-night.png
 panel.png
 cache/
+# Avviso "batteria scarica": lo rigenera `kindle/make_battery_panel.py` (e `deploy.ps1` lo fa da
+# solo), quindi non è un binario da versionare: cambierebbe a ogni esecuzione solo per l'ora.
+kindle/extensions/dashboard/battery-low.png
 # L'anteprima del README è versionata: i pattern qui sopra valgono a ogni livello, quindi senza
 # questa riga anche `docs/preview.png` verrebbe ignorato (e il README mostrerebbe un'immagine
 # mancante solo dopo il clone, non in locale dove il file esiste).

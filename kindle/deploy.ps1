@@ -139,6 +139,19 @@ $rendered = $template.Replace("__HOST__", $HostAddress).Replace("__PORT__", "$po
 $rendered = $rendered -replace "`r`n", "`n"
 if (-not $rendered.EndsWith("`n")) { $rendered += "`n" }
 
+# L'avviso "batteria scarica" e' un PNG 600x800 a 8 bit generato da Python con gli stessi TTF del
+# pannello (eips vuole quel formato, regola 12). Si rigenera qui invece di versionare il binario,
+# cosi' il testo dell'avviso non puo' invecchiare. Se la generazione fallisce il deploy prosegue:
+# senza il file il ciclo tiene l'ultimo pannello e lo scrive nel log.
+$batteryPanel = Join-Path $sourceDir "battery-low.png"
+try {
+    & $pythonExe (Join-Path $PSScriptRoot "make_battery_panel.py") | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "uscita $LASTEXITCODE" }
+    Write-Host ("avviso batteria: generato ({0}B)" -f (Get-Item -LiteralPath $batteryPanel).Length)
+} catch {
+    Write-Warning "avviso batteria non generato ($($_.Exception.Message)): il ciclo usera' l'ultimo pannello"
+}
+
 $target = Join-Path $KindleDrive "extensions\dashboard"
 $scriptPath = Join-Path $target "dashboard.sh"
 Write-Host "Kindle:  $KindleDrive"
@@ -174,12 +187,20 @@ if ($DryRun) {
     # verifica che il Kindle riceva l'indirizzo giusto invece dell'adattatore virtuale di Docker/WSL.
     Write-Host "`nValori renderizzati:"
     Write-Host ((($rendered -split "`n") | Where-Object { $_ -match "^(HOST|PORT|REFRESH_SECONDS)=" }) -join "`n")
+    # L'avviso di batteria e' un file che deve arrivare sul device: in DryRun si dice se c'e'.
+    $batteryState = if (Test-Path -LiteralPath $batteryPanel) { "pronto ($((Get-Item -LiteralPath $batteryPanel).Length)B)" } else { "ASSENTE" }
+    Write-Host "Avviso batteria: $batteryState"
     return
 }
 
 New-Item -ItemType Directory -Force -Path $target | Out-Null
 Copy-Item -LiteralPath (Join-Path $sourceDir "config.xml") -Destination $target -Force
 Copy-Item -LiteralPath (Join-Path $sourceDir "menu.json") -Destination $target -Force
+if (Test-Path -LiteralPath $batteryPanel) {
+    Copy-Item -LiteralPath $batteryPanel -Destination $target -Force
+} else {
+    Write-Warning "battery-low.png assente: sul device manchera' l'avviso di batteria scarica"
+}
 [System.IO.File]::WriteAllText($scriptPath, $rendered, (New-Object System.Text.UTF8Encoding($false)))
 Write-Host "Estensione copiata in $target"
 

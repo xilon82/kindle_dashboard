@@ -374,6 +374,24 @@ fra il terzo `download fallito` e il `base=` (una scrittura persa su `mmcblk0`, 
 dell'ar6k SDIO?). Ora il fenomeno è misurabile senza quelle righe, perché l'allarme di fallback e la riga del
 sonno nascosto non dipendono da cosa è riuscito a finire su disco.
 
+**Settima puntata: due morti con la stessa firma, `nessuna-interfaccia`.** Il log del 15–19/12 (14.841
+righe, un solo `cycle: avvio`) contiene due sole anomalie e sono identiche: 15/12 13:55 e 19/12 09:47 il
+ciclo scrive `panel: giro senza aggiornamento (radio giu', nessuna-interfaccia)` — cioè `wlan0` **assente**
+da `/sys/class/net`, non solo `down/0` — poi `suspend_preflight: … sospendo comunque` e il log si ferma:
+7h30 e 6h25 di silenzio, con la home del Kindle a schermo e un reset a mano. Con `wlan0=down/0` la stessa
+sospensione è invece rientrata **4 volte su 4** nello stesso log. Il discriminante non è «la radio è giù»,
+è «l'interfaccia non esiste»: è lo stato in cui il driver ar6k/MMC si è staccato e il resume non torna. Il
+pre-flight ora ha `interfaces_present()` come prima condizione (niente `echo mem`), e `update_panel` non
+aspetta più 20 s un link che non c'è.
+
+Nello stesso periodo la batteria è scesa 78% (15/12 09:54) → 7% (17/12 08:12) → **0%** (dal 17/12 08:23),
+con **213 campioni a 0%** in due giorni e mai un `carica=Yes`: il gauge si ferma a zero e il device
+continua, e la radio è morta due minuti dopo un campione a `batteria=0%`. Quindi la lettura della batteria non
+serve solo alla misura C9: sotto il 10% il ciclo dirada i risvegli (900 s), sotto il 2% non scarica, non
+sospende e mostra `battery-low.png` (600x800, `L`, generato con gli stessi TTF del pannello), con l'attesa
+a pezzi da 60 s per accorgersi del caricatore entro dieci minuti. Criterio per chiudere: 24 h senza
+`sospendo comunque` preceduti da `nessuna-interfaccia` e nessuna `sospensione...` come ultima riga.
+
 ## Vincoli di sicurezza
 
 - **Nessun comando** che spegne Wi-Fi, sospende o riavvia senza tua approvazione esplicita.

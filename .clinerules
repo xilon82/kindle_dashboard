@@ -318,6 +318,22 @@ Errori realmente accaduti qui, da non ripetere:
     del caso «oggi»: quello esistente partiva da un istante in cui l'all-day era ancora nel futuro,
     quindi passava senza esercitare niente — un test va scritto sul caso limite, non su quello comodo.
 
+38. **Una sospensione con l'interfaccia Wi-Fi *sparita* non rientra, e la batteria a 0% non e' un gauge
+    rotto.** Il 2026-12-15 (13:55) e il 2026-12-19 (09:47) l'ultimo stato scritto prima del silenzio e'
+    `nessuna-interfaccia`, cioe' `wlan0` assente da `/sys/class/net` (driver ar6k/MMC staccato), e in
+    entrambi i casi `suspend_preflight` ha risposto `sospendo comunque` perche' con `last_update_rc=2`
+    (radio giu') nessun ramo lo fermava. Con `wlan0=down/0` il resume e' invece tornato 4 volte su 4: la
+    differenza e' l'**assenza**, non il link giu'. Ora `interfaces_present()` e' una condizione del
+    pre-flight e del giro (senza interfaccia niente `echo mem` e nemmeno 20 s di `wait_link`). Corollari:
+    (a) il gauge del K4 si ferma a 0% e il device continua — 213 campioni a 0% in due giorni — quindi la
+    batteria va **letta e usata**: sotto 10% cadenza minima 900 s, sotto 2% niente radio e niente
+    sospensione, con avviso a schermo (la radio e' sparita due minuti dopo un campione a `batteria=0%`);
+    (b) `trim_log` girava solo all'avvio dello script, e un ciclo da quattro giorni ha portato
+    `dashboard.log` a 14.841 righe (986 KB) invece delle 2000 promesse: la pulizia va anche nel ciclo;
+    (c) l'avviso a schermo e' un **PNG 600x800 a 8 bit** generato con gli stessi TTF del pannello
+    (`kindle/make_battery_panel.py`), perche' sul K4 l'unico disegno verificato e' `eips -f -g` e le
+    opzioni di testo di `eips` non sono mai state provate: non si inventano opzioni per comodita'.
+
 ## §Workflow
 
 - Gate obbligatorio prima del commit: `python -m ruff check .` **e** `python -m pytest -q`, verdi.

@@ -22,6 +22,10 @@ REFRESH_SECONDS="__REFRESH__"
 
 WORK_DIR="/mnt/us/dashboard"
 LOG="$WORK_DIR/dashboard.log"
+# Avviso a schermo a batteria critica: PNG 600x800 a 8 bit generato da
+# `kindle/make_battery_panel.py` e copiato da `deploy.ps1`. Il ciclo lo disegna al posto del
+# pannello, cosi' lo stato si vede sul device e non solo nel log.
+BATTERY_IMAGE="$WORK_DIR/battery-low.png"
 # Ciclo in background: il pid serve per non avviarne due (regola del pid orfano) e il file STOP per
 # fermarlo senza kill a mano. Il framework ridisegna quando KUAL esce, quindi il pannello va ripreso.
 PID_FILE="$WORK_DIR/dashboard.pid"
@@ -188,13 +192,77 @@ battery_sample() {
 # minuti bastano per l'autonomia (C9) e per confrontare due configurazioni. Il timer e' a tempo e non a
 # numero di giri: con 90 s di giorno e 3600 s di notte "ogni 20 giri" sarebbe 30 minuti o 20 ore.
 BATTERY_SECONDS=600
+# Soglie di batteria, due. Il gauge del K4 si ferma a 0% e il device continua: il 2026-12-19 il log
+# ha 213 campioni a 0% in due giorni, quindi aspettare lo zero per reagire significa arrivare al
+# crollo (la radio e' sparita due minuti dopo un campione a `batteria=0%`). Sotto BATTERY_LOW la cadenza
+# non scende sotto 900 s; sotto BATTERY_CRITICAL il ciclo non scarica, non sospende e mostra
+# l'avviso a schermo. Le soglie si leggono dal campione, non da un contatore di giri.
+BATTERY_LOW=10
+BATTERY_LOW_SECONDS=900
+BATTERY_CRITICAL=2
+BATTERY_CRITICAL_SECONDS=1800
 
 log_battery() {
     battery_now="$(date +%s)"
     if [ $((battery_now - battery_last)) -ge "$BATTERY_SECONDS" ]; then
         battery_last=$battery_now
-        log "batteria=$(battery_sample)"
+        battery_text="$(battery_sample)"
+        log "batteria=$battery_text"
+        # Livello e stato di carica si estraggono da "NN% carica=Yes|No"; con `?` (demone muto)
+        # restano vuoti e lo stato diventa `sconosciuta`: su un dato che non c'e' non si decide.
+        battery_level="$(printf '%s' "$battery_text" | sed -n 's/^\([0-9][0-9]*\)%.*/\1/p')"
+        battery_charging="$(printf '%s' "$battery_text" | sed -n 's/.*carica=\([A-Za-z]*\).*/\1/p')"
+        battery_previous="${battery_state:-}"
+        if [ "$battery_charging" = "Yes" ]; then
+            # In carica il livello risale: la cadenza normale e la sospensione tornano da sole.
+            battery_state="carica"
+        else
+            case "$battery_level" in
+                '' | *[!0-9]*)
+                    battery_state="sconosciuta"
+                    ;;
+                *)
+                    if [ "$battery_level" -le "$BATTERY_CRITICAL" ]; then
+                        battery_state="critica"
+                    elif [ "$battery_level" -le "$BATTERY_LOW" ]; then
+                        battery_state="bassa"
+                    else
+                        battery_state="ok"
+                    fi
+                    ;;
+            esac
+        fi
+        # Una riga solo sulle transizioni: con 144 campioni al giorno la ripetizione sarebbe rumore.
+        if [ "$battery_state" != "$battery_previous" ]; then
+            log "batteria: stato $battery_state ($battery_text)"
+        fi
     fi
+}
+
+# Attesa a batteria critica: si dorme a pezzi da un minuto e si ricampiona. `log_battery` ha gia' il
+# suo timer da 10 minuti, quindi il costo e' quello di `sleep`; il guadagno e' che attaccare il
+# caricatore riporta il pannello entro ~10 minuti invece di aspettare tutta la cadenza (1800 s).
+critical_wait() {
+    remaining="$1"
+    # Guardia come in `hidden_sleep`: in `sh` un'aritmetica con un operando vuoto abortisce il ciclo.
+    case "$remaining" in
+        '' | *[!0-9]*)
+            return 0
+            ;;
+    esac
+    while [ "$remaining" -gt 0 ]; do
+        [ -f "$STOP_FILE" ] && return 0
+        if [ "$remaining" -lt 60 ]; then
+            sleep "$remaining"
+            remaining=0
+        else
+            sleep 60
+            remaining=$((remaining - 60))
+        fi
+        log_battery
+        [ "$battery_state" = "critica" ] || return 0
+    done
+    return 0
 }
 
 # Scarica un URL in un file. BusyBox 1.7.2 non ha `wget -T`, e un `wait` sul figlio non basta: se
@@ -300,6 +368,22 @@ wifi_note() {
     printf '%s' "${note:-nessuna-interfaccia}"
 }
 
+# La stessa lettura di `wifi_note`, ma come CONDIZIONE: `wlan0` che **sparisce** da sysfs non e' la
+# radio spenta, e' il driver ar6k/MMC che si e' staccato. Il 2026-12-15 (13:55) e il 2026-12-19
+# (09:47) e' l'ultimo stato scritto prima della morte, 2 su 2; con `wlan0=down/0` invece il resume e'
+# tornato 4 volte su 4. Quindi solo l'assenza blocca la sospensione, non il link giu'.
+interfaces_present() {
+    for iface in /sys/class/net/*; do
+        # Glob senza corrispondenze: resta il percorso letterale e non e' un'interfaccia.
+        [ -e "$iface" ] || continue
+        case "${iface##*/}" in
+            lo) continue ;;
+        esac
+        return 0
+    done
+    return 1
+}
+
 # Il link e' su? Stessa fonte del kernel di `wifi_note`, ma qui e' una CONDIZIONE e non solo una nota
 # nel log: dopo un risveglio `wlan0` resta `down/0` per qualche secondo mentre l'ar6k ricarica il
 # firmware, e quello e' l'unico stato in cui la sospensione non va armata (vedi `suspend_preflight`).
@@ -337,6 +421,12 @@ wait_link() {
 # 2 radio giu'. Contare la radio fra i fallimenti faceva scattare il backoff e ACCORCIAVA la cadenza
 # notturna da 3600 s a 300 s (sette sospensioni in 36 minuti, log del 2026-12-02).
 update_panel() {
+    # Interfaccia assente: non e' la radio spenta, e' il driver staccato (vedi
+    # `interfaces_present`). Qui non c'e' niente da tentare e `wait_link` sarebbe tempo buttato.
+    if ! interfaces_present; then
+        log "panel: giro senza aggiornamento (nessuna interfaccia di rete)"
+        return 2
+    fi
     # Attesa del link prima del primo tentativo. Saltare il giro qui era peggio: lasciava sospendere
     # con la radio a meta' — la condizione in cui la sospensione abortisce dopo 10 s (26 su 26) e,
     # due volte in due giorni, non e' piu' tornata. E' anche l'attesa che serve dopo `echo mem`: il
@@ -618,14 +708,13 @@ loop_running() {
     kill -0 "$loop_pid" 2>/dev/null
 }
 
-# Disegna il pannello gia' scaricato (senza rete: serve anche al warm-up).
-# `eips` scrive sul framebuffer: se framework e display sono in uno stato strano la chiamata puo'
-# restare appesa e con lei il ciclo, senza nemmeno una riga nel log. Stessa difesa del fetch:
-# sentinella e tetto, il padre non attende il figlio.
-draw_panel() {
+# Disegna un PNG con `eips`. `eips` scrive sul framebuffer: se framework e display sono in uno stato
+# strano la chiamata puo' restare appesa e con lei il ciclo, senza nemmeno una riga nel log. Stessa
+# difesa del fetch: sentinella e tetto, il padre non attende il figlio.
+draw_file() {
     draw_done=/tmp/draw.done
     rm -f "$draw_done"
-    ( "$EIPS" -f -g "$WORK_DIR/panel.png" >/dev/null 2>&1; : >"$draw_done" ) &
+    ( "$EIPS" -f -g "$1" >/dev/null 2>&1; : >"$draw_done" ) &
     draw_waited=0
     while [ "$draw_waited" -lt 20 ]; do
         if [ -f "$draw_done" ]; then
@@ -636,8 +725,24 @@ draw_panel() {
         draw_waited=$((draw_waited + 1))
     done
     rm -f "$draw_done"
-    log "draw: eips non ha risposto in 20 s"
+    log "draw: eips non ha risposto in 20 s ($1)"
     return 1
+}
+
+# Disegna il pannello gia' scaricato (senza rete: serve anche al warm-up).
+draw_panel() {
+    draw_file "$WORK_DIR/panel.png"
+}
+
+# Avviso di batteria critica: un PNG fisso, generato con gli stessi TTF del pannello. Se il file non
+# c'e' (deploy vecchio) si resta sull'ultimo pannello e lo si scrive nel log: un avviso mancante non
+# deve fermare il ciclo ne' farlo sospendere.
+draw_battery_warning() {
+    if [ ! -f "$BATTERY_IMAGE" ]; then
+        log "avviso batteria: $BATTERY_IMAGE assente, tengo l'ultimo pannello"
+        return 1
+    fi
+    draw_file "$BATTERY_IMAGE"
 }
 
 start_loop() {
@@ -737,6 +842,10 @@ start_cycle() {
         ( keep_awake ) >/dev/null 2>&1 &
         # Allarme di sicurezza per la prima finestra sveglia: warm-up piu' primo `/next`.
         arm_fallback
+        # Batteria nota PRIMA del primo giro: cadenza e sospensione dipendono da lei, e campionarla
+        # solo a fine giro significherebbe decidere al buio proprio all'avvio (device ripreso dal
+        # cassetto, magari a 3%).
+        log_battery
         # Il primo download vale come gli altri: se il server e' gia' giu' non serve aspettare tre
         # giri per accorgersene. `last_update_rc` e' l'esito che usa `suspend_preflight`.
         update_panel
@@ -769,8 +878,24 @@ start_cycle() {
                     [ "$backoff" -gt "$BACKOFF_MAX" ] && backoff=$BACKOFF_MAX
                 fi
             fi
+            # Batteria: sotto le soglie la cadenza minima sale. Un risveglio costa corrente per
+            # l'intero giro (resume, radio, eips), quindi diradarli e' l'unica leva che sposta
+            # l'autonomia di un ordine di grandezza.
+            if [ "$battery_state" = "bassa" ] && [ "$wait_s" -lt "$BATTERY_LOW_SECONDS" ]; then
+                wait_s="$BATTERY_LOW_SECONDS"
+            fi
+            if [ "$battery_state" = "critica" ] && [ "$wait_s" -lt "$BATTERY_CRITICAL_SECONDS" ]; then
+                wait_s="$BATTERY_CRITICAL_SECONDS"
+            fi
             log "cycle: sospensione $wait_s s"
-            if suspend_preflight; then
+            if [ "$battery_state" = "critica" ]; then
+                # A batteria critica non si dorme: la sospensione e' l'unica operazione che puo' non
+                # tornare (regola 35) e con la radio instabile e' esattamente cosi' che il device si
+                # e' bloccato il 2026-12-15 e il 2026-12-19. Si resta svegli, senza radio, e al
+                # campione dopo `carica=Yes` si riprende da soli.
+                log "cycle: batteria critica, niente sospensione (attendo $wait_s s)"
+                critical_wait "$wait_s"
+            elif suspend_preflight; then
                 if ! suspend_rtc "$wait_s"; then
                     log "cycle: sospensione non riuscita, attendo con sleep"
                     sleep "$wait_s"
@@ -786,8 +911,15 @@ start_cycle() {
             # che non abbiamo chiesto noi (vedi `hidden_sleep`).
             awake_wall_start="$(date +%s)"
             awake_up_start="$(uptime_seconds)"
-            update_panel
-            last_update_rc=$?
+            if [ "$battery_state" = "critica" ]; then
+                # Batteria critica: il giro non scarica. Non c'e' niente da mostrare al posto
+                # dell'avviso e la radio e' la voce di consumo piu' alta. `3` non e' un errore del
+                # server, quindi — come `2` — non alimenta `fails`.
+                last_update_rc=3
+            else
+                update_panel
+                last_update_rc=$?
+            fi
             case "$last_update_rc" in
                 0)
                     fails=0
@@ -797,15 +929,22 @@ start_cycle() {
                     fails=$((fails + 1))
                     ;;
                 *)
-                    # Radio giu': non e' il server a essere irraggiungibile. Contarlo fra i fallimenti
-                    # faceva scattare il backoff e accorciava la cadenza: si riprova al giro dopo.
+                    # Radio giu' (2) o batteria critica (3): non e' il server a essere
+                    # irraggiungibile. Contarli fra i fallimenti faceva scattare il backoff e
+                    # accorciava la cadenza: si riprova al giro dopo.
                     ;;
             esac
-            draw_panel
+            if [ "$battery_state" = "critica" ]; then
+                draw_battery_warning
+            else
+                draw_panel
+            fi
             rounds=$((rounds + 1))
             # Regola 28: un giro che non ha scaricato niente non e' "aggiornato".
             if [ "$last_update_rc" -eq 0 ]; then
                 log "cycle: aggiornato (giro $rounds)"
+            elif [ "$last_update_rc" -eq 3 ]; then
+                log "cycle: giro $rounds saltato (batteria critica)"
             else
                 log "cycle: giro $rounds senza aggiornamento (rc=$last_update_rc)"
             fi
@@ -815,6 +954,9 @@ start_cycle() {
             if [ "$hidden_slept" -gt "$HIDDEN_SLEEP_SECONDS" ]; then
                 log "cycle: sonno non armato dal ciclo di ${hidden_slept}s nel giro $rounds"
             fi
+            # Il log si tronca anche QUI: `trim_log` girava solo all'avvio dello script, e un ciclo
+            # da quattro giorni ha portato il file a 14.841 righe invece delle 2000 promesse.
+            [ $((rounds % 100)) -eq 0 ] && trim_log
             log_battery
             if [ "$max_rounds" -gt 0 ] && [ "$rounds" -ge "$max_rounds" ]; then
                 log "cycle: raggiunto il limite di $max_rounds giri"
@@ -1039,6 +1181,14 @@ suspend_rtc() {
 # solo in stato noto; altrimenti si usa `sleep`, che il ciclo prevede gia' e che costa solo batteria.
 suspend_preflight() {
     preflight_reason=""
+    # Interfaccia sparita: e' l'unico stato in cui una sospensione non e' mai tornata. Le due morti
+    # del 2026-12-15 (13:56) e del 2026-12-19 (09:47) hanno entrambe `nessuna-interfaccia` come
+    # ultimo stato prima di dormire, mentre con `wlan0=down/0` il resume e' tornato quattro volte su
+    # quattro. Qui si resta svegli: e' `sleep`, che il ciclo prevede gia'.
+    if ! interfaces_present; then
+        preflight_reason="nessuna interfaccia di rete (wlan0 assente)"
+        return 1
+    fi
     # Una sospensione abortita significa che la radio ha appena finito di ricaricare il firmware: si
     # salta un giro e si torna ad armare (il ciclo azzera il flag quando lo usa, una volta sola).
     if [ "${last_suspend_aborted:-0}" -ne 0 ]; then

@@ -795,6 +795,15 @@ Le tre lezioni sono finite nel codice, non solo nei documenti:
   ignora la propria richiesta di sospensione), un allarme di fallback ri-armato a 120 s dopo ogni risveglio,
   e la riga `sonno non armato dal ciclo` misurata come parete meno `/proc/uptime`. La lezione: **un buco nel
   log non dice da solo chi ha dormito**; serve il numero del kernel, non l'assenza di righe.
+- **e il blocco del 2026-12-19 era l'interfaccia sparita, con la batteria a terra.** Due sole anomalie in
+  14.841 righe di log, identiche: `nessuna-interfaccia` (cioè `wlan0` assente da sysfs, driver ar6k/MMC
+  staccato) seguita da `sospendo comunque` e da un sonno che non torna — 7h30 il 15/12 e 6h25 il 19/12,
+  con la home del Kindle a schermo e un reset a mano. Con `wlan0=down/0` la stessa sospensione rientrava.
+  Nel frattempo la batteria era a 0% da due giorni (213 campioni, mai un `carica=Yes`): il gauge si ferma a
+  zero e il device continua, quindi la soglia utile è il 10%, non lo zero. Ora `interfaces_present()` è una
+  condizione del pre-flight (senza interfaccia si usa `sleep`), la batteria bassa dirada i risvegli e
+  quella critica ferma radio e sospensione mostrando `battery-low.png` (600x800, `L`, generato con gli
+  stessi TTF del pannello), e `trim_log` gira anche nel ciclo.
 
 ---
 

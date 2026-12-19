@@ -150,6 +150,19 @@ config.toml -> collect() -> PanelData -> render_panel() -> PNG / HTTP
    propria richiesta di sospensione, mentre il suo standby non arma nulla e l'unica sveglia resta il tasto).
    La spia è la riga `sonno non armato dal ciclo di Ns`, misurata come parete meno `/proc/uptime`.
 
+16. **La batteria è un dato operativo e l'interfaccia di rete è una condizione, non una nota.** Il gauge
+   del K4 si ferma a 0% e il device continua (213 campioni a 0% in due giorni nel log del 2026-12-19),
+   quindi `log_battery` non si limita a scrivere: scompone il campione in `battery_level`/`battery_charging`,
+   ne ricava `battery_state` (`ok`/`bassa`/`critica`/`carica`/`sconosciuta`) e lo logga **solo sulle
+   transizioni**. Sotto `BATTERY_LOW` (10%) la cadenza non scende sotto 900 s; sotto `BATTERY_CRITICAL` (2%)
+   il ciclo **non scarica, non sospende** e disegna `battery-low.png` (600x800, modo `L`, generato da
+   `kindle/make_battery_panel.py` e copiato da `deploy.ps1`: su questo K4 l'unico disegno verificato è
+   `eips -f -g` con un'immagine a 8 bit). `?` vale `sconosciuta`: su un dato mancante non si decide.
+   In parallelo `interfaces_present()` è la condizione che mancava al pre-flight: **`wlan0` assente da
+   sysfs** (driver ar6k/MMC staccato) ha preceduto entrambe le morti del 2026-12-15 e del 2026-12-19,
+   mentre `wlan0=down/0` è rientrato 4 volte su 4; senza interfaccia si usa `sleep`. Il log si tronca
+   anche dentro il ciclo (`rounds % 100`), non solo all'avvio dello script.
+
 ### Configurazione
 
 TOML con sezioni `panel`, `location`, `weather`, `sea`, `calendar`, `waste`, `trains`, `render`,
@@ -349,6 +362,17 @@ senza `-i` è quella accettata) e tre sospensioni da **91/91/90 s** su 90 richie
 `powerd` ma **non** il nostro `echo mem`. Il primo tentativo (20:16) era fallito per un bug di `lipc_set` che
 non passava il valore a `lipc-set-prop`: `rc=1` senza messaggio sembrava un demone muto.
 
+**Settima puntata: il blocco del 2026-12-19 era l'interfaccia sparita, con la batteria a terra.** Il log
+(14.841 righe, dal 15/12) ha due sole anomalie e sono identiche: 15/12 13:55 e 19/12 09:47 `wlan0`
+**sparisce** da `/sys/class/net` (`panel: giro senza aggiornamento (radio giu', nessuna-interfaccia)`), il
+pre-flight risponde `sospendo comunque` (con `last_update_rc=2` nessun ramo lo fermava) e la sospensione
+non torna: 7h30 e 6h25 di silenzio, poi riavvio manuale e home del Kindle — il «menu» che si vede da
+fuori. Con `wlan0=down/0` la stessa sospensione è invece rientrata 4 volte su 4. Nel frattempo la batteria
+era scesa 78% → 7% → **0%** (dal 17/12 08:23, 213 campioni) senza mai un `carica=Yes`: il device ha girato
+due giorni a fondo scala e la radio è morta due minuti dopo un campione a `batteria=0%`. Da lì la guardia
+sull'assenza dell'interfaccia, le due soglie di batteria con l'avviso a schermo, e `trim_log` anche dentro
+il ciclo.
+
 Conseguenza di progetto: **il ciclo nativo è la visualizzazione predefinita** e il browser è il ripiego
 (`/panel.html` con meta refresh, tela 600x800 come il device). La voce **Avvia pannello (ciclo RTC)** è la prima del
 menu, **Ferma ciclo** la seconda; sotto stanno le voci diagnostiche (`Verifica server`, `Diagnostica`,
@@ -390,4 +414,4 @@ prova lo stato, non i mA).
 | `docs/preview.png` + `docs/make_preview.py` | chi scrive il README: anteprima versionata, rigenerata offline con dati inventati (`preview.png` invece è quella personale, ignorata da git) |
 | `config.example.toml` | utente: modello di configurazione commentato |
 | `tests/` | sviluppatori: comportamento atteso, da aggiornare con le modifiche |
-| `kindle/` | deploy: estensione KUAL + script host (`deploy.ps1`, `serve.ps1`, `autostart.ps1`) e diagnostica (`inspect_png.py`, `make_test_images.py`) |
+| `kindle/` | deploy: estensione KUAL + script host (`deploy.ps1`, `serve.ps1`, `autostart.ps1`) e diagnostica (`inspect_png.py`, `make_test_images.py`, `make_battery_panel.py`) |
