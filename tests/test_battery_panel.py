@@ -31,6 +31,17 @@ def test_the_warning_is_an_eight_bit_image_of_the_framebuffer(tmp_path: Path) ->
     assert image.format == "PNG"
 
 
+def test_the_warning_does_not_carry_a_generation_time() -> None:
+    """L'avviso e' un file statico copiato al deploy: un'ora stampata dentro sarebbe quella del
+    `deploy.ps1` (il 19/12) e resterebbe a schermo per giorni, dicendo «appena disegnata» quando non
+    lo e'. L'ora utile e' quella del pannello, che arriva dal server.
+    """
+
+    source = Path(make_battery_panel.__file__).read_text(encoding="utf-8")
+    assert "datetime" not in source
+    assert "strftime" not in source
+
+
 def test_the_warning_has_ink_and_is_not_a_blank_page(tmp_path: Path) -> None:
     image = _render(tmp_path).convert("L")
     black = image.histogram()[0]

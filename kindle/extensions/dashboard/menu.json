@@ -139,6 +139,20 @@
 			"action": "/mnt/us/extensions/dashboard/dashboard.sh",
 			"params": "resume_check",
 			"internal": "status Verifica che il device sia risvegliato correttamente"
+		},
+		{
+			"name": "Mostra avviso batteria",
+			"priority": 21,
+			"action": "/mnt/us/extensions/dashboard/dashboard.sh",
+			"params": "battery_warning",
+			"internal": "status Disegna battery-low.png (prova l'avviso di batteria scarica)"
+		},
+		{
+			"name": "Allinea orologio",
+			"priority": 22,
+			"action": "/mnt/us/extensions/dashboard/dashboard.sh",
+			"params": "clock",
+			"internal": "status Legge l'ora del server, allinea il fuso del ciclo e logga lo scarto"
 		}
 	]
 }

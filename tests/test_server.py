@@ -28,6 +28,10 @@ class FakeService:
     def png(self, height: int | None = None) -> bytes:
         return FAKE_PNG
 
+    def clock(self) -> tuple[int, int, str]:
+        # Valori fissi: l'endpoint deve restituirli nell'ordine epoch/offset/istante.
+        return 1766433600, 3600, "2026-12-22 21:00:00"
+
 
 def start(
     tmp_path, monkeypatch, service_cls: type = FakeService
@@ -72,6 +76,39 @@ def test_next_endpoint_returns_the_refresh_seconds(tmp_path, monkeypatch):
         httpd.shutdown()
         httpd.server_close()
         thread.join(timeout=5)
+
+
+def test_time_endpoint_returns_epoch_offset_and_stamp(tmp_path, monkeypatch):
+    """Il device non ha NTP e il 22/12/2026 mostrava un'ora in più con l'epoch corretto.
+
+    `/time` gli dà i tre valori separati — epoch per l'orologio, offset per il fuso, istante già
+    formattato per `date -s` — così non deve convertire nulla con il `date` del BusyBox 1.7.2.
+    """
+    httpd, thread = start(tmp_path, monkeypatch)
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        with urllib.request.urlopen(f"{base}/time", timeout=5) as response:
+            assert response.status == 200
+            assert response.headers["Content-Type"] == "text/plain; charset=utf-8"
+            assert response.read() == b"1766433600\n3600\n2026-12-22 21:00:00\n"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
+def test_panel_service_clock_uses_the_configured_timezone(tmp_path, monkeypatch):
+    """L'offset deve venire dal fuso del pannello, non dal fuso del container (di norma UTC)."""
+    monkeypatch.setattr(server, "collect", lambda *args, **kwargs: None)
+    config = Config(server=ServerConfig(host="127.0.0.1", port=0), cache_dir=tmp_path)
+    service = server.PanelService(config, Cache(tmp_path))
+
+    epoch, offset, stamp = service.clock()
+    moment = datetime.now(zone("Europe/Rome"))
+    assert abs(epoch - int(moment.timestamp())) <= 5
+    assert offset == int(moment.utcoffset().total_seconds())
+    parsed = datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S").replace(tzinfo=zone("Europe/Rome"))
+    assert abs(parsed.timestamp() - epoch) <= 1
 
 
 def test_panel_html_points_at_png_and_autorefreshes(tmp_path, monkeypatch):

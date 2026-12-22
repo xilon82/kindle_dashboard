@@ -43,7 +43,14 @@ config.toml -> collect() -> PanelData -> render_panel() -> PNG / HTTP
    fallimento si rappresenta con `Sync(error=..., stale=...)`, non con un'eccezione che risale.
 3. **Tutti gli orari sono aware e nel fuso di `config.weather.timezone`**; `ZoneInfo` si crea solo in
    `timezone_utils.zone()`.
-4. **L'ora mostrata è quella del PC** (baked nel PNG): il clock del Kindle non viene mai letto.
+4. **L'ora mostrata è quella del PC** (baked nel PNG): il clock del Kindle non viene mai letto. Il
+   device però ha un orologio suo, che nessuno sincronizza: il 2026-12-22 mostrava un'ora in più
+   (fuso UTC+2 invece di UTC+1) con l'epoch corretto, quindi il log diceva 07:46 dove il pannello
+   mostrava 06:46. Il ciclo non usa mai l'ora del device per decidere (solo differenze di tempo), ma
+   `sync_clock()` allinea la **visualizzazione** del log al server con `/time` (epoch, offset, istante
+   formattato) ed esporta `TZ` per il processo; `date -s` si applica solo se è l'**epoch** a scartare
+   oltre `CLOCK_SKEW_LIMIT` (60 s), mai per compensare un fuso sbagliato. Lo scarto è loggato in
+   `clock: device=… server=… scarto=…s` all'avvio e ogni 100 giri (cambio d'ora).
 5. **Il renderer produce un'immagine "L"** alla risoluzione richiesta e non ridimensiona: il device
    non deve scalare nulla. Il server usa `panel.width/height`, che è la tela del framebuffer
    (600x800) **per tutti**: browser e device ricevono la stessa immagine e il browser la scala via
@@ -154,14 +161,25 @@ config.toml -> collect() -> PanelData -> render_panel() -> PNG / HTTP
    del K4 si ferma a 0% e il device continua (213 campioni a 0% in due giorni nel log del 2026-12-19),
    quindi `log_battery` non si limita a scrivere: scompone il campione in `battery_level`/`battery_charging`,
    ne ricava `battery_state` (`ok`/`bassa`/`critica`/`carica`/`sconosciuta`) e lo logga **solo sulle
-   transizioni**. Sotto `BATTERY_LOW` (10%) la cadenza non scende sotto 900 s; sotto `BATTERY_CRITICAL` (2%)
-   il ciclo **non scarica, non sospende** e disegna `battery-low.png` (600x800, modo `L`, generato da
-   `kindle/make_battery_panel.py` e copiato da `deploy.ps1`: su questo K4 l'unico disegno verificato è
-   `eips -f -g` con un'immagine a 8 bit). `?` vale `sconosciuta`: su un dato mancante non si decide.
+   transizioni**. Sotto `BATTERY_LOW` (10%) la cadenza non scende sotto 900 s (anche per `sconosciuta`,
+   che non vale `ok`: su un dato mancante non si decide, ma non si risveglia il device ogni 90 s come
+   se il livello fosse noto e alto); sotto `BATTERY_CRITICAL` (2%) il ciclo **non scarica, non sospende**
+   e disegna `battery-low.png` — **prima** dell'attesa di `critical_wait`, non dopo: il 2026-12-22 la
+   transizione è scattata alle 06:46 e il primo tentativo di avviso è arrivato alle 07:16, mezz'ora di
+   pannello vecchio proprio quando serviva l'avviso. `critica` ha **isteresi**: si esce solo con
+   `carica=Yes` o sopra `BATTERY_LOW`, come promette il testo del PNG; senza isteresi un campione a 3%
+   dichiarava `bassa` e faceva ripartire la sospensione con la batteria a terra. Il PNG (600x800, modo
+   `L`, generato da `kindle/make_battery_panel.py`) è copiato da `deploy.ps1` in
+   `<kindle>:\extensions\dashboard\`, che è **la stessa** cartella che il ciclo legge via
+   `EXTENSION_DIR`: il 2026-12-22 lo cercava in `$WORK_DIR` e scriveva `avviso batteria ... assente`
+   24 volte al giorno con il file a un percorso di distanza. Il PNG è statico e non porta un'ora:
+   quella del deploy resterebbe a schermo per giorni.
    In parallelo `interfaces_present()` è la condizione che mancava al pre-flight: **`wlan0` assente da
    sysfs** (driver ar6k/MMC staccato) ha preceduto entrambe le morti del 2026-12-15 e del 2026-12-19,
    mentre `wlan0=down/0` è rientrato 4 volte su 4; senza interfaccia si usa `sleep`. Il log si tronca
-   anche dentro il ciclo (`rounds % 100`), non solo all'avvio dello script.
+   anche dentro il ciclo (`rounds % 100`) con tetto **20000** righe (coda 10000): con 1000 righe e
+   cinque-sei righe per giro la storia copriva meno di quattro ore, e la mattina del 22/12 era già
+   stata tagliata quando si è andati a leggerla.
 
 ### Configurazione
 

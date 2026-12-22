@@ -334,6 +334,29 @@ Errori realmente accaduti qui, da non ripetere:
     (`kindle/make_battery_panel.py`), perche' sul K4 l'unico disegno verificato e' `eips -f -g` e le
     opzioni di testo di `eips` non sono mai state provate: non si inventano opzioni per comodita'.
 
+39. **Un asset dell'estensione ha un solo percorso, e il test deve legare i due file.** Il 2026-12-22
+    `deploy.ps1` copiava `battery-low.png` in `<kindle>:\extensions\dashboard\` mentre il ciclo lo
+    cercava in `$WORK_DIR` (`/mnt/us/dashboard`): 24 righe `avviso batteria ... assente` in un giorno,
+    con il file presente a un percorso di distanza, e a batteria scarica restava a schermo il pannello
+    vecchio. Il test che doveva impedirlo verificava che la stringa `battery-low.png` comparisse in
+    `deploy.ps1`, non **dove** finiva: passava verde su un bug reale. Morale: quando due file devono
+    concordare su un percorso, il test estrae la costante dal template (`EXTENSION_DIR`) e la confronta
+    con la destinazione del deploy, altrimenti fissa solo la meta' che si vede. Corollario: un PNG
+    statico non puo' portare l'ora del disegno — quella del deploy resta a schermo per giorni e sembra
+    appena generata; l'ora utile e' quella del pannello, che viene dal server. E l'avviso va disegnato
+    **appena** lo stato diventa critico, non dopo l'attesa: il 22/12 e' arrivato mezz'ora dopo.
+
+40. **L'orologio del device non e' quello del server: si misura, non si deduce.** Il 2026-12-22 il
+    pannello mostrava 06:46 e il log diceva 07:46: il device aveva l'**epoch corretto** (mtime FAT32
+    `21:51:38Z`, cioe' 22:51 italiane) e un fuso a UTC+2 invece di UTC+1. Prima di dire «l'ora non
+    torna» si confronta il `LastWriteTime` del log (che il driver FAT scrive in UTC) con la riga, e si
+    legge lo scarto scritto all'avvio (`clock: device=... server=... scarto=...s`). Il rimedio e' `TZ`
+    (solo per il processo) per l'ora mostrata e `date -s` **solo** se scarta l'epoch: correggere
+    l'orologio per compensare un fuso sbagliato sposta l'epoch di un'ora e nasconde il problema. Il
+    device non ha NTP e non c'e' autostart, quindi un ciclo lungo rilegge `/time` ogni 100 giri (cambio
+    d'ora). Corollario: `trim_log` va dimensionato sulla verbosita' attuale (cinque-sei righe per giro),
+    non su quella di quando e' stato scritto: con tetto 1000 la mattina del fermo era gia' tagliata.
+
 ## §Workflow
 
 - Gate obbligatorio prima del commit: `python -m ruff check .` **e** `python -m pytest -q`, verdi.

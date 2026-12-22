@@ -130,12 +130,16 @@ $template = [System.IO.File]::ReadAllText(
 )
 # Un segnaposto sparito dal template produrrebbe uno script che il device esegue lo stesso, con un
 # valore sbagliato al posto giusto: meglio fermarsi qui.
-foreach ($placeholder in @("__HOST__", "__PORT__", "__REFRESH__")) {
+foreach ($placeholder in @("__HOST__", "__PORT__", "__REFRESH__", "__SCRIPT_VERSION__")) {
     if ($template -notmatch [regex]::Escape($placeholder)) {
         throw "dashboard.sh.template non contiene ${placeholder}: il file generato sarebbe sbagliato"
     }
 }
-$rendered = $template.Replace("__HOST__", $HostAddress).Replace("__PORT__", "$port").Replace("__REFRESH__", "$refreshSeconds")
+# Versione del codice: hash breve del template, non dei valori resi. Il ciclo la scrive in
+# `cycle: avvio (versione=...)`. Senza, davanti a un pannello fermo non si sa quale script sta
+# girando: il 2026-12-22 quello sul device era del 19/12 e dal log non era possibile accorgersene.
+$scriptVersion = (Get-FileHash -LiteralPath (Join-Path $sourceDir "dashboard.sh.template") -Algorithm SHA256).Hash.Substring(0, 8).ToLowerInvariant()
+$rendered = $template.Replace("__HOST__", $HostAddress).Replace("__PORT__", "$port").Replace("__REFRESH__", "$refreshSeconds").Replace("__SCRIPT_VERSION__", $scriptVersion)
 $rendered = $rendered -replace "`r`n", "`n"
 if (-not $rendered.EndsWith("`n")) { $rendered += "`n" }
 
@@ -186,7 +190,7 @@ if ($DryRun) {
     # HOST, PORT e REFRESH_SECONDS non sono nelle prime righe (sono commenti): stamparli è l'unica
     # verifica che il Kindle riceva l'indirizzo giusto invece dell'adattatore virtuale di Docker/WSL.
     Write-Host "`nValori renderizzati:"
-    Write-Host ((($rendered -split "`n") | Where-Object { $_ -match "^(HOST|PORT|REFRESH_SECONDS)=" }) -join "`n")
+    Write-Host ((($rendered -split "`n") | Where-Object { $_ -match "^(HOST|PORT|REFRESH_SECONDS|SCRIPT_VERSION)=" }) -join "`n")
     # L'avviso di batteria e' un file che deve arrivare sul device: in DryRun si dice se c'e'.
     $batteryState = if (Test-Path -LiteralPath $batteryPanel) { "pronto ($((Get-Item -LiteralPath $batteryPanel).Length)B)" } else { "ASSENTE" }
     Write-Host "Avviso batteria: $batteryState"

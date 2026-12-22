@@ -467,10 +467,10 @@ def test_low_battery_slows_the_cycle_and_blocks_the_suspend() -> None:
     assert "BATTERY_LOW_SECONDS" in cycle and "BATTERY_CRITICAL_SECONDS" in cycle
     assert "batteria critica, niente sospensione" in cycle
     assert "saltato (batteria critica)" in cycle
-    # Il ramo critico esce con `critical_wait` PRIMA del pre-flight: la sospensione non viene armata.
-    before_preflight = cycle.split("elif suspend_preflight")[0]
-    assert 'critical_wait "$wait_s"' in before_preflight
-    assert "suspend_rtc" not in before_preflight
+    # Il ramo critico attende e non arma mai la sospensione: l'ordine nel corpo del ciclo e' la
+    # garanzia (non c'e' piu' un `elif suspend_preflight` da cui tagliare).
+    assert cycle.index('critical_wait "$wait_s"') < cycle.index("if suspend_preflight; then")
+    assert "suspend_rtc" not in cycle[: cycle.index('critical_wait "$wait_s"')]
     # L'attesa a pezzi ricampiona la batteria: attaccare il caricatore riporta il pannello subito.
     wait = _function_body(template, "critical_wait")
     assert "sleep 60" in wait
@@ -486,13 +486,88 @@ def test_a_critical_battery_draws_the_warning_instead_of_the_panel() -> None:
     """
 
     template = TEMPLATE.read_text(encoding="utf-8")
-    assert 'BATTERY_IMAGE="$WORK_DIR/battery-low.png"' in template
+    assert 'BATTERY_IMAGE="$EXTENSION_DIR/battery-low.png"' in template
     draw = _function_body(template, "draw_battery_warning")
     assert 'draw_file "$BATTERY_IMAGE"' in draw
     assert 'assente' in draw
     # `draw_panel` e `draw_battery_warning` passano dalla stessa sentinella, non da due copie.
     assert 'draw_file "$WORK_DIR/panel.png"' in _function_body(template, "draw_panel")
     assert "draw_battery_warning" in _function_body(template, "start_cycle")
+
+
+def test_the_battery_warning_ships_where_the_device_looks_for_it() -> None:
+    """Il 2026-12-22 il deploy copiava `battery-low.png` in `extensions/dashboard` mentre il ciclo
+    lo cercava in `$WORK_DIR`: 24 righe `avviso batteria ... assente` in un giorno, con il file
+    presente a un percorso di distanza, e a batteria scarica restava a schermo il pannello vecchio.
+    Questo test lega la costante del template alla destinazione del deploy: se divergono, e' rosso.
+    """
+
+    template = TEMPLATE.read_text(encoding="utf-8")
+    declared = re.search(r'^EXTENSION_DIR="([^"]+)"$', template, re.MULTILINE)
+    assert declared, "EXTENSION_DIR non dichiarata nel template"
+    assert declared.group(1) == "/mnt/us/extensions/dashboard"
+    assert 'BATTERY_IMAGE="$EXTENSION_DIR/battery-low.png"' in template
+
+    deploy = DEPLOY.read_text(encoding="utf-8-sig")
+    # La cartella dell'estensione sul device: `deploy.ps1` copia li' anche `battery-low.png`.
+    assert re.search(r'\$target = Join-Path \$KindleDrive "extensions\\dashboard"', deploy)
+    assert "Copy-Item -LiteralPath $batteryPanel -Destination $target" in deploy
+
+
+def test_the_warning_is_drawn_before_the_critical_battery_wait() -> None:
+    """Il 2026-12-22 la transizione a `critica` e' stata alle 07:46:11 (06:46 reali) e il primo
+    tentativo di avviso alle 08:16:18, perche' `draw_battery_warning` stava DOPO i 1800 s di
+    `critical_wait`: mezz'ora di pannello vecchio proprio quando serviva l'avviso.
+    """
+
+    cycle = _function_body(TEMPLATE.read_text(encoding="utf-8"), "start_cycle")
+    assert cycle.index("draw_battery_warning") < cycle.index('critical_wait "$wait_s"')
+
+
+def test_a_critical_battery_does_not_flip_back_at_the_first_oscillation() -> None:
+    """Il gauge del K4 oscilla (0% -> 4% -> 0%): senza isteresi un campione a 3% dichiarava `bassa`
+    e faceva ripartire la sospensione con la batteria a terra. Si esce da `critica` solo sopra
+    `BATTERY_LOW` (10%) o con il caricatore, che e' anche cio' che promette l'avviso a schermo.
+    """
+
+    battery = _function_body(TEMPLATE.read_text(encoding="utf-8"), "log_battery")
+    assert (
+        'elif [ "$battery_previous" = "critica" ] && [ "$battery_level" -le "$BATTERY_LOW" ]; then'
+        in battery
+    )
+
+
+def test_the_cycle_aligns_the_clock_with_the_server() -> None:
+    """Il device non ha NTP e il 2026-12-22 mostrava un'ora in piu' (fuso UTC+2 invece di UTC+1)
+    mentre l'epoch era corretto: il log diceva 07:46 dove il pannello mostrava 06:46. `TZ` allinea
+    l'ora mostrata; `date -s` si usa solo se e' l'epoch a scartare (`CLOCK_SKEW_LIMIT`).
+    """
+
+    template = TEMPLATE.read_text(encoding="utf-8")
+    assert "CLOCK_SKEW_LIMIT=60" in template
+    sync = _function_body(template, "sync_clock")
+    assert "/time" in sync
+    assert "export TZ=" in sync
+    assert "date -s" in sync
+    assert "CLOCK_SKEW_LIMIT" in sync
+    cycle = _function_body(template, "start_cycle")
+    # All'avvio (prima di datare `cycle: avvio`) e ogni cento giri, per il cambio d'ora.
+    assert cycle.count("sync_clock") >= 2
+    assert cycle.index("sync_clock") < cycle.index("cycle: avvio")
+    assert "clock" in _commands()
+
+
+def test_the_deployed_script_reports_its_version() -> None:
+    """Il 2026-12-22 lo script sul device era del 19/12 e dal log non si poteva sapere quale
+    versione stesse girando: `deploy.ps1` sostituisce `__SCRIPT_VERSION__` con un hash breve.
+    """
+
+    template = TEMPLATE.read_text(encoding="utf-8")
+    assert 'SCRIPT_VERSION="__SCRIPT_VERSION__"' in template
+    assert "versione=$SCRIPT_VERSION" in template
+    deploy = DEPLOY.read_text(encoding="utf-8-sig")
+    assert "__SCRIPT_VERSION__" in deploy
+    assert "Get-FileHash" in deploy
 
 
 def test_the_log_is_trimmed_while_the_cycle_runs() -> None:

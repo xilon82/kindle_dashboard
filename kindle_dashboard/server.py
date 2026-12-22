@@ -77,6 +77,18 @@ class PanelService:
                 size,
             )
 
+    def clock(self) -> tuple[int, int, str]:
+        """Ora del server: epoch, offset in secondi e istante nel fuso del pannello.
+
+        Serve al device, che non ha NTP e nel 2026-12-22 mostrava un'ora in più (fuso UTC+2 invece
+        di UTC+1) mentre il suo epoch era corretto: senza questi tre valori il log e il PNG — che
+        porta l'ora del server — non si possono confrontare. L'offset viaggia separato dall'epoch
+        perché il device deve allineare il fuso, non spostare l'orologio.
+        """
+        moment = datetime.now(zone(self._config.timezone))
+        offset = int(moment.utcoffset().total_seconds())
+        return int(moment.timestamp()), offset, moment.strftime("%Y-%m-%d %H:%M:%S")
+
     def _current_data(self) -> PanelData:
         age = time.monotonic() - self._collected_at
         if self._data is None or age >= _COLLECT_GUARD_SECONDS:
@@ -166,6 +178,11 @@ def _handler(service: PanelService) -> type[BaseHTTPRequestHandler]:
                 # Secondi al prossimo aggiornamento: il client nativo li usa come durata della
                 # sospensione, cosi' la cadenza (giorno/notte) resta decisa solo da `schedule.py`.
                 self._send_text(HTTPStatus.OK, f"{service.refresh_seconds}\n")
+            elif path == "/time":
+                # Tre righe e non JSON: il `date` del BusyBox 1.7.2 non fa parsing e il device le
+                # legge con `sed -n 'Np'`, come gia' fa `deploy.ps1` con config.toml.
+                epoch, offset, stamp = service.clock()
+                self._send_text(HTTPStatus.OK, f"{epoch}\n{offset}\n{stamp}\n")
             elif path in {"/panel.html", "/"}:
                 self._send(
                     HTTPStatus.OK,

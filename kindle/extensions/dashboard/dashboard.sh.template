@@ -19,13 +19,22 @@ HOST="__HOST__"
 PORT="__PORT__"
 # Cadenza diurna del pannello: il ciclo la usa quando `/next` non risponde.
 REFRESH_SECONDS="__REFRESH__"
+# Versione del codice deployata (`deploy.ps1` la sostituisce con un hash breve del template): senza
+# questa riga, davanti a un pannello fermo, non si puo' sapere dal log quale script sta girando — ed
+# e' il motivo per cui il 22/12/2026 non si sapeva se il fix della batteria fosse arrivato.
+SCRIPT_VERSION="__SCRIPT_VERSION__"
 
 WORK_DIR="/mnt/us/dashboard"
 LOG="$WORK_DIR/dashboard.log"
+# Gli asset dell'estensione stanno accanto a questo script: e' la cartella in cui `deploy.ps1` copia
+# `battery-low.png`. Il 22/12/2026 l'avviso era cercato in `$WORK_DIR` (dove vivono log e panel.png),
+# quindi il ciclo scriveva `avviso batteria ... assente` 24 volte al giorno con il file presente a un
+# percorso di distanza, e a batteria scarica restava a schermo il pannello vecchio.
+EXTENSION_DIR="/mnt/us/extensions/dashboard"
 # Avviso a schermo a batteria critica: PNG 600x800 a 8 bit generato da
 # `kindle/make_battery_panel.py` e copiato da `deploy.ps1`. Il ciclo lo disegna al posto del
 # pannello, cosi' lo stato si vede sul device e non solo nel log.
-BATTERY_IMAGE="$WORK_DIR/battery-low.png"
+BATTERY_IMAGE="$EXTENSION_DIR/battery-low.png"
 # Ciclo in background: il pid serve per non avviarne due (regola del pid orfano) e il file STOP per
 # fermarlo senza kill a mano. Il framework ridisegna quando KUAL esce, quindi il pannello va ripreso.
 PID_FILE="$WORK_DIR/dashboard.pid"
@@ -107,12 +116,15 @@ log() {
     echo "$(date '+%Y-%m-%dT%H:%M:%S') $*" >>"$LOG"
 }
 
-# Il log cresce a ogni voce e vive sulla partizione utente da 4 GB: oltre 2000 righe si tiene la
-# coda, altrimenti dopo mesi ogni voce di menu diventa lenta a scrivere.
+# Il log cresce a ogni voce e vive sulla partizione utente da 4 GB: oltre 20000 righe si tiene la
+# coda, altrimenti dopo mesi ogni voce di menu diventa lenta a scrivere. Il tetto era 2000 quando il
+# ciclo scriveva una riga per giro; dal 2026-12-03 ne scrive cinque o sei, quindi 1000 righe
+# coprivano meno di quattro ore e la mattina del 22/12 (il fermo delle 06:46) era gia' stata tagliata
+# quando si e' andati a leggerla.
 trim_log() {
     [ -f "$LOG" ] || return 0
-    if [ "$(wc -l <"$LOG")" -gt 2000 ]; then
-        tail -n 1000 "$LOG" >"$LOG.tmp" && mv "$LOG.tmp" "$LOG"
+    if [ "$(wc -l <"$LOG")" -gt 20000 ]; then
+        tail -n 10000 "$LOG" >"$LOG.tmp" && mv "$LOG.tmp" "$LOG"
     fi
 }
 
@@ -223,6 +235,13 @@ log_battery() {
                     ;;
                 *)
                     if [ "$battery_level" -le "$BATTERY_CRITICAL" ]; then
+                        battery_state="critica"
+                    elif [ "$battery_previous" = "critica" ] && [ "$battery_level" -le "$BATTERY_LOW" ]; then
+                        # Isteresi: il gauge oscilla (0% -> 4% -> 0%) e senza questa riga un campione
+                        # a 3% dichiarava `bassa` e faceva ripartire la sospensione con la batteria a
+                        # terra — la condizione in cui il resume non torna. Si esce da `critica` solo
+                        # sopra BATTERY_LOW o con il caricatore collegato, che e' anche cio' che
+                        # promette l'avviso a schermo ("riparte sopra il 10%").
                         battery_state="critica"
                     elif [ "$battery_level" -le "$BATTERY_LOW" ]; then
                         battery_state="bassa"
@@ -556,6 +575,76 @@ which_list() {
     log "comandi:$found"
 }
 
+# Secondi di scarto oltre i quali si corregge l'epoch del device. Sotto questa soglia l'errore e'
+# rumore (il fetch e `date` non cadono nello stesso istante) e spostare l'orologio non serve.
+CLOCK_SKEW_LIMIT=60
+
+# Allinea il device all'orologio del server, che e' l'unica fonte dell'ora mostrata nel PNG.
+# Il 2026-12-22 il device aveva l'epoch corretto ma un fuso UTC+2 invece di UTC+1: il log diceva
+# 07:46 mentre il pannello mostrava 06:46, quindi il fermo delle 06:45 sembrava avvenuto un'ora dopo.
+# Due correzioni distinte: `TZ` (solo per questo processo) per l'ora mostrata, `date -s` solo se e'
+# l'epoch a scartare. Nessuna scrittura persistente: alla fine dello script il device torna com'era.
+sync_clock() {
+    if [ -z "$WGET" ]; then
+        log "clock: wget assente, ora del device lasciata com'e'"
+        return 1
+    fi
+    clock_tmp="$WORK_DIR/clock.txt"
+    if ! fetch_url "http://$HOST:$PORT/time" "$clock_tmp"; then
+        rm -f "$clock_tmp"
+        log "clock: server non raggiungibile, ora del device lasciata com'e'"
+        return 1
+    fi
+    clock_epoch="$(sed -n '1p' "$clock_tmp")"
+    clock_offset="$(sed -n '2p' "$clock_tmp")"
+    clock_stamp="$(sed -n '3p' "$clock_tmp")"
+    rm -f "$clock_tmp"
+    case "$clock_epoch" in
+        '' | *[!0-9]*)
+            log "clock: epoch non numerico ($clock_epoch)"
+            return 1
+            ;;
+    esac
+    # Offset in formato POSIX: `TZ=UTC-1` significa UTC+1 (segno invertito rispetto a utcoffset).
+    clock_abs="${clock_offset#-}"
+    clock_abs="${clock_abs#+}"
+    case "$clock_abs" in
+        '' | *[!0-9]*)
+            log "clock: offset non numerico ($clock_offset)"
+            return 1
+            ;;
+    esac
+    case "$clock_offset" in
+        -*) clock_sign="+" ;;
+        *) clock_sign="-" ;;
+    esac
+    clock_hours=$((clock_abs / 3600))
+    clock_minutes=$(( (clock_abs % 3600) / 60 ))
+    if [ "$clock_minutes" -eq 0 ]; then
+        export TZ="UTC${clock_sign}${clock_hours}"
+    else
+        export TZ="UTC${clock_sign}${clock_hours}:${clock_minutes}"
+    fi
+    clock_skew=$(( $(date +%s) - clock_epoch ))
+    clock_abs_skew="${clock_skew#-}"
+    log "clock: device=$(date '+%Y-%m-%dT%H:%M:%S') epoch=$(date +%s) server=$clock_epoch scarto=${clock_skew}s tz=$TZ"
+    if [ "$clock_abs_skew" -gt "$CLOCK_SKEW_LIMIT" ]; then
+        # La stringa del server e' coerente qui perche' `TZ` e' gia' il suo. Se questo BusyBox non
+        # ha `date -s`, l'exit code lo dice e si prosegue con il solo fuso allineato.
+        report clock_set date -s "$clock_stamp"
+    fi
+    return 0
+}
+
+# Voce di menu: prova `date -s` con l'ora corrente (innocuo se funziona, exit code se manca) e poi
+# allinea al server. Le opzioni del BusyBox 1.7.2 si verificano sul device, non nel container.
+clock_check() {
+    report clock_before sh -c "date '+%Y-%m-%dT%H:%M:%S' ; date +%s"
+    report clock_set_local date -s "$(date '+%Y-%m-%d %H:%M:%S')"
+    sync_clock
+    report clock_after sh -c "date '+%Y-%m-%dT%H:%M:%S' ; date +%s"
+}
+
 # Inventario in sola lettura: dice quali strumenti esistono su *questo* firmware invece di dedurlo
 # dal nome commerciale del Kindle. Nessun comando qui cambia stato.
 inventory() {
@@ -827,7 +916,12 @@ start_cycle() {
     # prima il ciclo e' morto dentro la sospensione. Va letta PRIMA di questa riga di avvio, che
     # altrimenti diventerebbe lei "l'ultima riga".
     previous="$(last_log_line)"
-    log "cycle: avvio (giri=$max_rounds, 0=infinito, ultima-riga=${previous:-vuoto})"
+    # Prima di datare l'avvio: il device non ha NTP e il 2026-12-22 mostrava un'ora in piu' (fuso
+    # UTC+2 invece di UTC+1) mentre il PNG portava l'ora del server. `sync_clock` esporta TZ per
+    # questo processo, quindi tutte le righe successive — compresa questa — sono nel fuso del
+    # pannello, e il log si legge accanto al pannello senza conversioni a mente.
+    sync_clock
+    log "cycle: avvio (versione=$SCRIPT_VERSION, giri=$max_rounds, 0=infinito, ultima-riga=${previous:-vuoto})"
     (
         trap 'rm -f "$PID_FILE"' 0
         battery_last=0
@@ -847,9 +941,16 @@ start_cycle() {
         # cassetto, magari a 3%).
         log_battery
         # Il primo download vale come gli altri: se il server e' gia' giu' non serve aspettare tre
-        # giri per accorgersene. `last_update_rc` e' l'esito che usa `suspend_preflight`.
-        update_panel
-        last_update_rc=$?
+        # giri per accorgersene. `last_update_rc` e' l'esito che usa `suspend_preflight`. A batteria
+        # critica pero' non si scarica nemmeno qui: senza questa guardia il warm-up ridisegnava
+        # l'ultimo pannello invece dell'avviso.
+        if [ "$battery_state" = "critica" ]; then
+            last_update_rc=3
+            draw_battery_warning
+        else
+            update_panel
+            last_update_rc=$?
+        fi
         case "$last_update_rc" in
             0) fails=0 ;;
             1) fails=1 ;;
@@ -857,7 +958,11 @@ start_cycle() {
         esac
         backoff=$BACKOFF_START
         for _ in 1 2 3; do
-            draw_panel
+            if [ "$battery_state" = "critica" ]; then
+                draw_battery_warning
+            else
+                draw_panel
+            fi
             log "cycle: disegnato (warm-up)"
             sleep 5
         done
@@ -887,24 +992,36 @@ start_cycle() {
             if [ "$battery_state" = "critica" ] && [ "$wait_s" -lt "$BATTERY_CRITICAL_SECONDS" ]; then
                 wait_s="$BATTERY_CRITICAL_SECONDS"
             fi
-            log "cycle: sospensione $wait_s s"
+            if [ "$battery_state" = "sconosciuta" ] && [ "$wait_s" -lt "$BATTERY_LOW_SECONDS" ]; then
+                # Un campione mancante non e' una batteria piena: con `?` non si decide ("su un dato
+                # che non c'e' non si decide"), ma non si nemmeno risveglia il device ogni 90 s come
+                # se il livello fosse noto e alto. Cadenza bassa, sospensione come prima.
+                wait_s="$BATTERY_LOW_SECONDS"
+            fi
             if [ "$battery_state" = "critica" ]; then
                 # A batteria critica non si dorme: la sospensione e' l'unica operazione che puo' non
                 # tornare (regola 35) e con la radio instabile e' esattamente cosi' che il device si
                 # e' bloccato il 2026-12-15 e il 2026-12-19. Si resta svegli, senza radio, e al
                 # campione dopo `carica=Yes` si riprende da soli.
-                log "cycle: batteria critica, niente sospensione (attendo $wait_s s)"
+                # L'avviso viene disegnato PRIMA dell'attesa: il 2026-12-22 lo stato e' diventato
+                # critico alle 07:46:11 (06:46 reali) e il primo tentativo di avviso e' arrivato alle
+                # 08:16:18, dopo i 1800 s di `critical_wait`, lasciando mezz'ora di pannello vecchio.
+                log "cycle: attesa $wait_s s (batteria critica, niente sospensione)"
+                draw_battery_warning
                 critical_wait "$wait_s"
-            elif suspend_preflight; then
-                if ! suspend_rtc "$wait_s"; then
-                    log "cycle: sospensione non riuscita, attendo con sleep"
+            else
+                log "cycle: sospensione $wait_s s"
+                if suspend_preflight; then
+                    if ! suspend_rtc "$wait_s"; then
+                        log "cycle: sospensione non riuscita, attendo con sleep"
+                        sleep "$wait_s"
+                    fi
+                else
+                    log "cycle: sospensione rinviata ($preflight_reason), attendo con sleep"
+                    # L'informazione e' stata usata una volta: al prossimo giro si torna a sospendere.
+                    last_suspend_aborted=0
                     sleep "$wait_s"
                 fi
-            else
-                log "cycle: sospensione rinviata ($preflight_reason), attendo con sleep"
-                # L'informazione e' stata usata una volta: al prossimo giro si torna a sospendere.
-                last_suspend_aborted=0
-                sleep "$wait_s"
             fi
             [ -f "$STOP_FILE" ] && break
             # Finestra "sveglia": orologio di parete e uptime presi insieme, per accorgersi di un sonno
@@ -956,7 +1073,12 @@ start_cycle() {
             fi
             # Il log si tronca anche QUI: `trim_log` girava solo all'avvio dello script, e un ciclo
             # da quattro giorni ha portato il file a 14.841 righe invece delle 2000 promesse.
-            [ $((rounds % 100)) -eq 0 ] && trim_log
+            if [ $((rounds % 100)) -eq 0 ]; then
+                trim_log
+                # Riallineamento periodico: al cambio d'ora l'offset del server cambia e TZ
+                # resterebbe quello vecchio. Cento giri sono ~2,5 h alla cadenza diurna di 90 s.
+                sync_clock
+            fi
             log_battery
             if [ "$max_rounds" -gt 0 ] && [ "$rounds" -ge "$max_rounds" ]; then
                 log "cycle: raggiunto il limite di $max_rounds giri"
@@ -1305,8 +1427,14 @@ case "$1" in
     sleep)
         allow_sleep
         ;;
+    battery_warning)
+        draw_battery_warning
+        ;;
+    clock)
+        clock_check
+        ;;
     *)
-        echo "uso: $0 {check|diag|inventory|images|show [file]|loop|stop|cycle|wifi_off|wifi_on|wifi_cycle|rtc_info|rtc_arm|suspend_rtc|resume_check|rtc_cycle|awake|sleep}"
+        echo "uso: $0 {check|diag|inventory|images|show [file]|loop|stop|cycle|wifi_off|wifi_on|wifi_cycle|rtc_info|rtc_arm|suspend_rtc|resume_check|rtc_cycle|awake|sleep|battery_warning|clock}"
         exit 2
         ;;
 esac

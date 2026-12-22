@@ -861,6 +861,8 @@ subito (era già successo). Il totale lo stampa `python -m pytest -q`.
 | Il telefono mostra il pannello vecchio | `<img>` con URL fisso | cache-buster `?t=<epoch>` |
 | Il deploy "riuscito" non copiava nulla | `Select-Object -First N` ha ucciso lo script | non filtrare l'output |
 | Accenti corrotti negli script del Kindle | `Get-Content -Raw` legge UTF-8 come ANSI | `ReadAllText(..., UTF8)` + LF |
+| A batteria scarica il pannello resta fermo e l'avviso non compare | `battery-low.png` era copiato in `extensions/dashboard` e cercato in `$WORK_DIR`; l'avviso era disegnato **dopo** i 1800 s di attesa | `EXTENSION_DIR` come unica fonte (con test che lega la destinazione del deploy), `draw_battery_warning` prima di `critical_wait`, isteresi fino al 10% |
+| Il pannello mostra `06:46` e il log `07:46` | il device aveva il fuso a UTC+2 con l'**epoch corretto**; il PNG porta l'ora del server | `/time` + `sync_clock`: `TZ` (solo per il processo) per l'ora mostrata, `date -s` solo se scarta l'epoch; lo scarto finisce nel log |
 
 ---
 
@@ -897,7 +899,7 @@ kindle_dashboard/
   model.py             dataclass frozen condivise
   collect.py           orchestrazione, cache, Sync
   cache.py             ultimo payload buono su disco (scrittura atomica)
-  server.py            HTTP: /panel.png (con ?h=), /panel.html, /health, /next; PanelService
+  server.py            HTTP: /panel.png (con ?h=), /panel.html, /health, /next, /time; PanelService
   __main__.py          CLI: render / serve / resolve-station
   exceptions.py        SourceError e ConfigError (i tipi che attivano cache e messaggi)
   timezone_utils.py    unico punto che crea ZoneInfo e interpreta gli istanti ISO

@@ -16,7 +16,6 @@ avere già la dimensione giusta.
 from __future__ import annotations
 
 import argparse
-from datetime import datetime
 from pathlib import Path
 
 from PIL import Image, ImageDraw
@@ -68,12 +67,13 @@ def battery_icon(draw: ImageDraw.ImageDraw, center_x: int, top: int) -> int:
 
 
 def battery_panel() -> Image.Image:
-    """Avviso a tutta pagina: icona, titolo, istruzione e ora in cui è stato disegnato.
+    """Avviso a tutta pagina: icona, titolo e istruzione.
 
-    L'ora in basso è la stessa leva della scheda di test: dice subito se l'immagine a schermo è
-    quella appena disegnata o un pannello vecchio rimasto lì.
+    L'immagine è **statica** e non porta un'ora: quella del `deploy` resterebbe a schermo per giorni
+    e direbbe «appena disegnata» quando non lo è (il file era del 19/12 e a schermo il 22/12). L'ora
+    che conta è quella del pannello, che arriva dal server.
     """
-    width, height = FRAMEBUFFER
+    width = FRAMEBUFFER[0]
     image = Image.new("L", FRAMEBUFFER, "white")
     draw = ImageDraw.Draw(image)
 
@@ -81,7 +81,6 @@ def battery_panel() -> Image.Image:
     title_font = fonts.load(56, bold=True)
     subtitle_font = fonts.load(36)
     detail_font = fonts.load(26)
-    stamp_font = fonts.load(20)
 
     title_top = icon_bottom + 60
     _centered(draw, TITLE, title_font, title_top, width)
@@ -91,14 +90,6 @@ def battery_panel() -> Image.Image:
     detail_top = title_top + 160
     for index, line in enumerate(layout.wrap_text(DETAIL, detail_font, width - 2 * MARGIN, lines=2)):
         _centered(draw, line, detail_font, detail_top + index * 40, width)
-
-    stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
-    draw.text(
-        (width - MARGIN - stamp_font.getlength(stamp), height - MARGIN - 20),
-        stamp,
-        font=stamp_font,
-        fill=0,
-    )
     return image
 
 
