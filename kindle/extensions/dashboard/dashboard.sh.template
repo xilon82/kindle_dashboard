@@ -39,6 +39,22 @@ BATTERY_IMAGE="$EXTENSION_DIR/battery-low.png"
 # fermarlo senza kill a mano. Il framework ridisegna quando KUAL esce, quindi il pannello va ripreso.
 PID_FILE="$WORK_DIR/dashboard.pid"
 STOP_FILE="$WORK_DIR/STOP"
+# Avviso a schermo quando il ciclo non da' piu' segni di vita: PNG 600x800 a 8 bit generato da
+# `kindle/make_battery_panel.py` insieme a `battery-low.png`. Lo disegna il guardiano, che e' un
+# secondo processo: un ciclo morto non puo' disegnare il proprio avviso.
+STUCK_IMAGE="$EXTENSION_DIR/cycle-stuck.png"
+# Copia dell'avviso in tmpfs, fatta all'avvio del ciclo: disegnarlo non deve dipendere dal FAT se il
+# bus MMC si blocca (il 2026-12-29 anche il menu KUAL, che legge `menu.json` da /mnt/us, era bianco).
+STUCK_IMAGE_TMP="/tmp/cycle-stuck.png"
+GUARD_PID_FILE="$WORK_DIR/dashboard.guard.pid"
+# Battito del ciclo: `date +%s` dell'ultimo giro e stato dichiarato (`awake`, `sleeping:N`,
+# `waiting:N`, `done`). Vivono in /tmp (tmpfs): scriverli non passa da nessun bus.
+BEAT_FILE="/tmp/cycle.beat"
+STATE_FILE="/tmp/cycle.state"
+# Ogni quanti secondi guarda il guardiano, e quanto oltre l'attesa dichiarata dal ciclo un battito
+# fermo diventa sospetto (un giro dura ~90 s: download, disegno, pre-flight).
+GUARD_SECONDS=30
+GUARD_MARGIN=300
 # 30 s: abbastanza per fermare il ciclo fra due disegni, abbastanza rado da non martellare le fonti.
 LOOP_SECONDS=30
 # Server irraggiungibile: dopo tre giri falliti l'attesa raddoppia (300 -> 600 -> 1200 -> 1800). Senza
@@ -140,8 +156,8 @@ last_log_line() {
 battery_capacity() {
     for candidate in /sys/class/power_supply/*/capacity; do
         if [ -r "$candidate" ]; then
-            cat "$candidate"
-            return 0
+            io_read "$candidate" 2
+            return $?
         fi
     done
     return 1
@@ -162,7 +178,9 @@ battery_percent() {
             return 0
             ;;
     esac
-    percent="$(powerd_test -s 2>/dev/null | sed -n 's/.*[^0-9]\([0-9][0-9]*\)%.*/\1/p' | head -n 1)"
+    # `powerd_test` parla con `powerd`: passa da `battery_sample`, che ha la sentinella. Una pipe
+    # dentro `$( )` non protegge da un D state e `kill -9` non lo libera (regola 32).
+    percent="$(battery_sample 2>/dev/null | sed -n 's/^\([0-9][0-9]*\)%.*/\1/p' | head -n 1)"
     case "$percent" in
         '' | *[!0-9]*)
             return 1
@@ -307,25 +325,97 @@ fetch_url() {
     return 1
 }
 
+# Legge un file che puo' bloccare chi lo legge: sysfs di un driver in riassetto, il nodo I2C del
+# PMIC (`rtc1/since_epoch`), un attributo di un'interfaccia che sta sparendo. Un `cat` dentro
+# `$( )` mette il CICLO STESSO in **D state**, dove `kill -9` non lo uccide: il 2026-12-29 il
+# ciclo si e' fermato cosi', dopo `cycle: sospensione 3600 s`, con il device sveglio, il pannello
+# congelato per 13 ore e nessun modo di recuperarlo se non il reset lungo.
+# Stessa forma di `fetch_url`: il figlio legge e lascia la sentinella, il padre fa polling con un
+# tetto e non usa `wait` (che aspetterebbe anche un figlio bloccato). Tetto 2 s: queste letture,
+# quando rispondono, rispondono in millisecondi.
+# Esiti: 0 valore in stdout (vuoto = file assente o illeggibile), 1 il file non risponde.
+io_read() {
+    io_file="$1"
+    io_limit="${2:-2}"
+    io_done=/tmp/io.done
+    rm -f "$io_done" /tmp/io.out
+    ( cat "$io_file" >/tmp/io.out 2>/dev/null; : >"$io_done" ) &
+    io_waited=0
+    while [ "$io_waited" -lt "$io_limit" ]; do
+        if [ -f "$io_done" ]; then
+            rm -f "$io_done"
+            tr -d '\r\n' </tmp/io.out
+            return 0
+        fi
+        sleep 1
+        io_waited=$((io_waited + 1))
+    done
+    rm -f "$io_done"
+    log "io_read: $io_file non risponde in ${io_limit}s"
+    return 1
+}
+
+# Scrive un valore in un nodo sysfs (l'allarme RTC). Stessa sentinella di `io_read`, perche' anche
+# la scrittura passa dal bus del PMIC e puo' restare appesa.
+# Esiti: 0 scritto, 1 rifiutato dal driver, 2 il file non risponde entro il tetto.
+io_write() {
+    write_file="$1"
+    write_value="$2"
+    write_limit="${3:-2}"
+    write_done=/tmp/io.done
+    rm -f "$write_done" /tmp/io.err /tmp/io.rc
+    ( echo "$write_value" >"$write_file" 2>/tmp/io.err; echo $? >/tmp/io.rc; : >"$write_done" ) &
+    write_waited=0
+    while [ "$write_waited" -lt "$write_limit" ]; do
+        if [ -f "$write_done" ]; then
+            rm -f "$write_done"
+            write_rc="$(cat /tmp/io.rc 2>/dev/null)"
+            [ "$write_rc" = "0" ] && return 0
+            # Il messaggio del driver nella stessa riga: senza, `rc=1` non distingue il valore
+            # rifiutato dal nodo occupato (regola 36, secondo corollario).
+            log "io_write: $write_file <- $write_value rifiutato (rc=${write_rc:-?}) $(tr -d '\r\n' </tmp/io.err 2>/dev/null)"
+            return 1
+        fi
+        sleep 1
+        write_waited=$((write_waited + 1))
+    done
+    rm -f "$write_done"
+    log "io_write: $write_file non risponde in ${write_limit}s"
+    return 2
+}
+
 # Le chiamate `lipc-*` non hanno un timeout: se il demone non risponde (wi-fi che si riassocia,
 # framework occupato) restano appese e bloccano il ciclo, che tiene il device sveglio senza disegnare
 # ne' sospendere. Il 2026-12-01 e' successo davvero: `wifi_on: richiesto, attesa CONNECTED...` alle
-# 20:31 e la riga successiva nel log e' lo stop manuale delle 20:54. Il watchdog costa quanto
-# `fetch_url`: si legge lo stato in un file, non in una pipe, cosi' il `kill` funziona.
+# 20:31 e, come riga successiva, lo stop manuale delle 20:54. Un watchdog `sleep` + `kill -9` non
+# basta: un processo in D state non muore, e `wait` sul figlio aspetta anche lui. Quindi sentinella
+# come `fetch_url`, con l'output su file (non in una pipe) e il tetto nel ciclo del padre.
 lipc_get() {
-    "$LIPC_GET" "$1" >/tmp/lipc.out 2>/dev/null &
-    lipc_pid=$!
-    ( sleep 3; kill -9 "$lipc_pid" 2>/dev/null ) &
-    lipc_watchdog=$!
-    wait "$lipc_pid"
-    lipc_rc=$?
-    kill "$lipc_watchdog" 2>/dev/null
-    if [ "$lipc_rc" -ne 0 ]; then
-        log "lipc_get: $1 non ha risposto (rc=$lipc_rc)"
-        return 1
-    fi
-    tr -d '\r\n' </tmp/lipc.out
-    return 0
+    lipc_done=/tmp/lipc.done
+    rm -f "$lipc_done" /tmp/lipc.out /tmp/lipc.rc
+    ( "$LIPC_GET" "$1" >/tmp/lipc.out 2>/dev/null; echo $? >/tmp/lipc.rc; : >"$lipc_done" ) &
+    lipc_waited=0
+    while [ "$lipc_waited" -lt 3 ]; do
+        if [ -f "$lipc_done" ]; then
+            rm -f "$lipc_done"
+            lipc_rc="$(cat /tmp/lipc.rc 2>/dev/null)"
+            case "$lipc_rc" in
+                0)
+                    tr -d '\r\n' </tmp/lipc.out
+                    return 0
+                    ;;
+                *)
+                    log "lipc_get: $1 non ha risposto (rc=${lipc_rc:-?})"
+                    return 1
+                    ;;
+            esac
+        fi
+        sleep 1
+        lipc_waited=$((lipc_waited + 1))
+    done
+    rm -f "$lipc_done"
+    log "lipc_get: $1 non risponde in 3s"
+    return 1
 }
 
 lipc_set() {
@@ -334,24 +424,30 @@ lipc_set() {
     # Il valore va passato: senza, `lipc-set-prop` stampa l'uso ed esce con rc=1 — ed e' quello che
     # faceva questa funzione fino al 2026-12-03 (`preventScreenSaver=1 -> fallito`), con tutte le
     # scritture di proprieta' Int che fallivano in silenzio.
+    lipc_done=/tmp/lipc.done
+    rm -f "$lipc_done" /tmp/lipc.out /tmp/lipc.rc
     if [ -n "${4:-}" ]; then
-        "$LIPC_SET" "$1" "$4" "$2" "$3" >/tmp/lipc.out 2>&1 &
+        ( "$LIPC_SET" "$1" "$4" "$2" "$3" >/tmp/lipc.out 2>&1; echo $? >/tmp/lipc.rc; : >"$lipc_done" ) &
     else
-        "$LIPC_SET" "$1" "$2" "$3" >/tmp/lipc.out 2>&1 &
+        ( "$LIPC_SET" "$1" "$2" "$3" >/tmp/lipc.out 2>&1; echo $? >/tmp/lipc.rc; : >"$lipc_done" ) &
     fi
-    lipc_pid=$!
-    ( sleep 10; kill -9 "$lipc_pid" 2>/dev/null ) &
-    lipc_watchdog=$!
-    wait "$lipc_pid"
-    lipc_rc=$?
-    kill "$lipc_watchdog" 2>/dev/null
-    if [ "$lipc_rc" -ne 0 ]; then
-        # Il messaggio del binario sta in /tmp/lipc.out: senza, `rc=1` non distingue il valore mancante
-        # dal tipo sbagliato o dal demone muto.
-        log "lipc_set: $1 $2=$3 non ha risposto (rc=$lipc_rc) $(tr -d '\r\n' </tmp/lipc.out 2>/dev/null)"
-        return 1
-    fi
-    return 0
+    lipc_waited=0
+    while [ "$lipc_waited" -lt 10 ]; do
+        if [ -f "$lipc_done" ]; then
+            rm -f "$lipc_done"
+            lipc_rc="$(cat /tmp/lipc.rc 2>/dev/null)"
+            [ "$lipc_rc" = "0" ] && return 0
+            # Il messaggio del binario sta in /tmp/lipc.out: senza, `rc=1` non distingue il valore
+            # mancante dal tipo sbagliato o dal demone muto.
+            log "lipc_set: $1 $2=$3 non ha risposto (rc=${lipc_rc:-?}) $(tr -d '\r\n' </tmp/lipc.out 2>/dev/null)"
+            return 1
+        fi
+        sleep 1
+        lipc_waited=$((lipc_waited + 1))
+    done
+    rm -f "$lipc_done"
+    log "lipc_set: $1 $2=$3 non risponde in 10s"
+    return 1
 }
 
 # Firma PNG senza dipendere dal `grep` sui file binari: BusyBox 1.37 (nel container) restituisce 1
@@ -380,8 +476,8 @@ wifi_note() {
         case "$name" in
             lo) continue ;;
         esac
-        state="$(cat "$iface/operstate" 2>/dev/null)"
-        carrier="$(cat "$iface/carrier" 2>/dev/null)"
+        state="$(io_read "$iface/operstate" 2)" || state="muto"
+        carrier="$(io_read "$iface/carrier" 2)" || carrier="muto"
         note="$note $name=${state:-?}/${carrier:-?}"
     done
     printf '%s' "${note:-nessuna-interfaccia}"
@@ -406,24 +502,33 @@ interfaces_present() {
 # Il link e' su? Stessa fonte del kernel di `wifi_note`, ma qui e' una CONDIZIONE e non solo una nota
 # nel log: dopo un risveglio `wlan0` resta `down/0` per qualche secondo mentre l'ar6k ricarica il
 # firmware, e quello e' l'unico stato in cui la sospensione non va armata (vedi `suspend_preflight`).
+# Tre esiti, perche' non sono la stessa cosa: 0 link su, 1 link giu', **2 sysfs non risponde**.
+# "Giu'" autorizza a dormire, "non lo so" no — il 2026-12-29 il ciclo si e' fermato leggendo qui.
 link_up() {
     for iface in /sys/class/net/*; do
         name="${iface##*/}"
         case "$name" in
             lo) continue ;;
         esac
-        [ "$(cat "$iface/operstate" 2>/dev/null)" = "up" ] || continue
-        [ "$(cat "$iface/carrier" 2>/dev/null)" = "1" ] && return 0
+        state="$(io_read "$iface/operstate" 2)" || return 2
+        [ "$state" = "up" ] || continue
+        carrier="$(io_read "$iface/carrier" 2)" || return 2
+        [ "$carrier" = "1" ] && return 0
     done
     return 1
 }
 
 # Attesa del link con tetto, stesso polling a 1 s di `fetch_url`. Il tetto e' un parametro perche'
 # qui i secondi si pagano a ogni giro (la cadenza diurna e' 90 s) e non sempre vale la pena aspettare.
+# Se sysfs non risponde si smette subito: venti giri di attesa su un file muto sono solo tempo.
 wait_link() {
     link_waited=0
     while [ "$link_waited" -lt "${1:-20}" ]; do
-        link_up && return 0
+        link_up
+        case $? in
+            0) return 0 ;;
+            2) return 2 ;;
+        esac
         sleep 1
         link_waited=$((link_waited + 1))
     done
@@ -450,7 +555,15 @@ update_panel() {
     # con la radio a meta' — la condizione in cui la sospensione abortisce dopo 10 s (26 su 26) e,
     # due volte in due giorni, non e' piu' tornata. E' anche l'attesa che serve dopo `echo mem`: il
     # `wget` del K4 non riprova e la radio impiega qualche secondo a passare traffico.
-    if ! wait_link 20; then
+    wait_link 20
+    link_rc=$?
+    if [ "$link_rc" -eq 2 ]; then
+        # sysfs muto: non e' la radio spenta, e' il driver che non risponde. Stesso esito (2, non un
+        # fallimento del server) ma il motivo nel log e' un altro.
+        log "panel: giro senza aggiornamento (sysfs non risponde, $(wifi_note))"
+        return 2
+    fi
+    if [ "$link_rc" -ne 0 ]; then
         log "panel: giro senza aggiornamento (radio giu', $(wifi_note))"
         return 2
     fi
@@ -549,16 +662,78 @@ allow_sleep() {
     powerd_screen_saver 0
 }
 
+# La proprieta' serve solo quando il device resta **sveglio e inattivo** a lungo (le attese di rinvio,
+# `critical_wait`): li' `powerd` sospenderebbe senza allarme (regola 36). Mentre si dorme con l'RTC
+# resta a 0, cosi' — se il ciclo muore — il tasto accensione risponde e il device si recupera senza il
+# reset lungo: il 2026-12-29, con la proprieta' a 1 per tutta la vita del ciclo, l'unica uscita e'
+# stata tenere premuto il pulsante per 20 secondi.
+# Una chiamata LIPC per TRANSIZIONE, non per giro: sono processi che possono restare in D state, e a
+# 90 s di cadenza sarebbero 660 al giorno.
+saver_state="sconosciuto"
+set_screen_saver() {
+    [ "$saver_state" = "$1" ] && return 0
+    saver_state="$1"
+    ( powerd_screen_saver "$1" ) >/dev/null 2>&1 &
+}
+
+# Battito del ciclo: il guardiano legge questi due file. `date +%s` in un file invece di `stat -c %Y`,
+# che il BusyBox 1.7.2 potrebbe non avere.
+heartbeat() {
+    date +%s >"$BEAT_FILE"
+    if [ -n "${1:-}" ]; then
+        echo "$1" >"$STATE_FILE"
+    fi
+}
+
+# Come sta un processo: `state=S|D` e `wchan` da /proc. Serve a distinguere un ciclo vivo da un ciclo
+# in D state, che `kill -9` non libera: il 2026-12-29 il pid era vivo e muto.
+pid_note() {
+    pid_who="$1"
+    case "$pid_who" in
+        '' | *[!0-9]*)
+            printf 'pid sconosciuto'
+            return 0
+            ;;
+    esac
+    if [ ! -r "/proc/$pid_who/stat" ]; then
+        printf 'pid %s assente' "$pid_who"
+        return 0
+    fi
+    pid_s="$(sed "s/.*) //" "/proc/$pid_who/stat" 2>/dev/null)"
+    pid_s="${pid_s%% *}"
+    pid_w="$(cat "/proc/$pid_who/wchan" 2>/dev/null)"
+    printf 'pid %s state=%s wchan=%s' "$pid_who" "${pid_s:-?}" "${pid_w:-?}"
+}
+
 # Una riga per comando, con l'exit code: il log si legge via USB e un output multi-riga lo
 # renderebbe illeggibile, mentre l'exit code e' l'unica cosa che distingue "ha funzionato" da
 # "ha risposto 0 senza fare nulla" (il caso di eips su questo firmware).
+# La cattura passa da una sentinella: `inventory` e `diag` girano `powerd_test`, `eips -i`, `ip link`,
+# `dmesg` e letture sysfs — ognuno puo' restare in D state, e una voce di menu appesa e' peggio di una
+# riga mancante (la voce e' proprio quella che si apre quando il resto non risponde).
+REPORT_TIMEOUT=10
 report() {
     label="$1"
     shift
-    out="$("$@" 2>&1)"
-    rc=$?
-    [ -n "$out" ] || out="<vuoto>"
-    log "$label exit=$rc: $(printf '%s' "$out" | tr '\n' '|')"
+    report_done=/tmp/report.done
+    rm -f "$report_done" /tmp/report.out /tmp/report.rc
+    ( "$@" >/tmp/report.out 2>&1; echo $? >/tmp/report.rc; : >"$report_done" ) &
+    report_waited=0
+    while [ "$report_waited" -lt "$REPORT_TIMEOUT" ]; do
+        if [ -f "$report_done" ]; then
+            rm -f "$report_done"
+            rc="$(cat /tmp/report.rc 2>/dev/null)"
+            out="$(cat /tmp/report.out 2>/dev/null)"
+            [ -n "$out" ] || out="<vuoto>"
+            log "$label exit=${rc:-?}: $(printf '%s' "$out" | tr '\n' '|')"
+            return 0
+        fi
+        sleep 1
+        report_waited=$((report_waited + 1))
+    done
+    rm -f "$report_done"
+    log "$label: nessun esito, il comando non risponde in ${REPORT_TIMEOUT}s"
+    return 1
 }
 
 which_list() {
@@ -578,6 +753,46 @@ which_list() {
 # Secondi di scarto oltre i quali si corregge l'epoch del device. Sotto questa soglia l'errore e'
 # rumore (il fetch e `date` non cadono nello stesso istante) e spostare l'orologio non serve.
 CLOCK_SKEW_LIMIT=60
+
+# L'epoch del device combacia con quello del server (tolleranza 2 s: il fetch e `date` non cadono
+# nello stesso istante)?
+clock_matches() {
+    clock_now="$(date +%s)"
+    clock_diff=$((clock_now - $1))
+    case "$clock_diff" in
+        -*) clock_diff="${clock_diff#-}" ;;
+    esac
+    [ "$clock_diff" -le 2 ]
+}
+
+# `date -s` esiste su questo BusyBox ma **non accetta il formato ISO**: il 2026-12-28 il log diceva
+# `clock_set exit=1: date: invalid date '2026-12-28 22:54:38'` e lo scarto e' cresciuto da -23 s a
+# -357 s senza mai una correzione, perche' il rimedio falliva in silenzio a ogni giro.
+# Il BusyBox 1.7.2 vuole `MMDDhhmm[[CC]YY][.ss]`, le versioni recenti `@epoch`: si provano in
+# ordine, si scrive l'esito di ognuna (`report`), e si rilegge l'epoch per confermare — un `rc=0`
+# senza effetto non e' un orologio a posto.
+clock_set() {
+    clock_target="$1"
+    clock_stamp_value="$2"
+    # 1) `@epoch`: BusyBox >= 1.20 e coreutils.
+    report clock_set_epoch date -s "@$clock_target"
+    clock_matches "$clock_target" && return 0
+    # 2) Il formato di questo BusyBox, ricavato dall'istante del server
+    #    ("YYYY-MM-DD hh:mm:ss" -> "MMDDhhmmCCYY.ss"). Nessuna conversione con `date -d`: qui non c'e'.
+    #    Con `sed` e non `tr '-:'`: un primo argomento che comincia con `-` viene preso per un'opzione
+    #    (`tr: unrecognized option`), e il formato compatto non verrebbe mai provato.
+    set -- $(printf '%s' "$clock_stamp_value" | sed 's/[-:]/ /g')
+    if [ "$#" -ge 6 ]; then
+        report clock_set_compact date -s "$2$3$4$5$1.$6"
+        clock_matches "$clock_target" && return 0
+    fi
+    # 3) ISO: e' quello che il server manda, e su questo firmware e' stato rifiutato. Resta come
+    #    ultima speranza per un firmware che accetti `date -s` ma non gli altri due formati.
+    report clock_set_iso date -s "$clock_stamp_value"
+    clock_matches "$clock_target" && return 0
+    log "clock: nessun formato di date -s accettato, lo scarto resta (device=$(date +%s) server=$clock_target)"
+    return 1
+}
 
 # Allinea il device all'orologio del server, che e' l'unica fonte dell'ora mostrata nel PNG.
 # Il 2026-12-22 il device aveva l'epoch corretto ma un fuso UTC+2 invece di UTC+1: il log diceva
@@ -629,9 +844,9 @@ sync_clock() {
     clock_abs_skew="${clock_skew#-}"
     log "clock: device=$(date '+%Y-%m-%dT%H:%M:%S') epoch=$(date +%s) server=$clock_epoch scarto=${clock_skew}s tz=$TZ"
     if [ "$clock_abs_skew" -gt "$CLOCK_SKEW_LIMIT" ]; then
-        # La stringa del server e' coerente qui perche' `TZ` e' gia' il suo. Se questo BusyBox non
-        # ha `date -s`, l'exit code lo dice e si prosegue con il solo fuso allineato.
-        report clock_set date -s "$clock_stamp"
+        # La stringa del server e' coerente qui perche' `TZ` e' gia' il suo. I formati di `date -s`
+        # si provano in ordine: su questo BusyBox quello ISO viene rifiutato (vedi `clock_set`).
+        clock_set "$clock_epoch" "$clock_stamp"
     fi
     return 0
 }
@@ -640,7 +855,8 @@ sync_clock() {
 # allinea al server. Le opzioni del BusyBox 1.7.2 si verificano sul device, non nel container.
 clock_check() {
     report clock_before sh -c "date '+%Y-%m-%dT%H:%M:%S' ; date +%s"
-    report clock_set_local date -s "$(date '+%Y-%m-%d %H:%M:%S')"
+    # Il formato compatto di questo BusyBox: `%m%d%H%M%Y.%S` = MMDDhhmmCCYY.ss.
+    report clock_set_local date -s "$(date '+%m%d%H%M%Y.%S')"
     sync_clock
     report clock_after sh -c "date '+%Y-%m-%dT%H:%M:%S' ; date +%s"
 }
@@ -742,10 +958,14 @@ images() {
         [ -f "$file" ] || continue
         found=1
         # -c pulisce lo schermo: senza, un'immagine vecchia puo' sembrare quella nuova.
-        "$EIPS" -c >/dev/null 2>&1
-        out="$("$EIPS" -f -g "$file" 2>&1)"
-        rc=$?
-        log "immagine $(basename "$file") exit=$rc ${out:+-> $out}"
+        # `eips` scrive sul framebuffer e puo' restare appesa: sentinella e tetto come nel disegno
+        # del pannello. Una voce di menu che non torna e' peggio di un'immagine non disegnata.
+        eips_guarded -c
+        if eips_guarded -f -g "$file"; then
+            log "immagine $(basename "$file") disegnata"
+        else
+            log "immagine $(basename "$file") non disegnata (eips non risponde)"
+        fi
         sleep 3
     done
     if [ "$found" -eq 0 ]; then
@@ -765,9 +985,11 @@ show() {
         log "show: file assente $file"
         return 1
     fi
-    out="$("$EIPS" -f -g "$file" 2>&1)"
-    rc=$?
-    log "show $(basename "$file") exit=$rc ${out:+-> $out}"
+    if eips_guarded -f -g "$file"; then
+        log "show $(basename "$file") disegnato"
+    else
+        log "show $(basename "$file") non disegnato (eips non risponde)"
+    fi
 }
 
 # Il framework ridisegna quando KUAL esce, quindi un'immagine disegnata una volta sparisce. Un ciclo
@@ -797,13 +1019,14 @@ loop_running() {
     kill -0 "$loop_pid" 2>/dev/null
 }
 
-# Disegna un PNG con `eips`. `eips` scrive sul framebuffer: se framework e display sono in uno stato
-# strano la chiamata puo' restare appesa e con lei il ciclo, senza nemmeno una riga nel log. Stessa
-# difesa del fetch: sentinella e tetto, il padre non attende il figlio.
-draw_file() {
+# Ogni chiamata a `eips` passa da qui, argomenti di `eips` compresi: scrive sul framebuffer e se
+# framework e display sono in uno stato strano puo' restare appesa (D state), e con lei il ciclo,
+# senza nemmeno una riga nel log. Stessa difesa del fetch: sentinella e tetto, il padre non attende
+# il figlio.
+eips_guarded() {
     draw_done=/tmp/draw.done
     rm -f "$draw_done"
-    ( "$EIPS" -f -g "$1" >/dev/null 2>&1; : >"$draw_done" ) &
+    ( "$EIPS" "$@" >/dev/null 2>&1; : >"$draw_done" ) &
     draw_waited=0
     while [ "$draw_waited" -lt 20 ]; do
         if [ -f "$draw_done" ]; then
@@ -814,8 +1037,13 @@ draw_file() {
         draw_waited=$((draw_waited + 1))
     done
     rm -f "$draw_done"
-    log "draw: eips non ha risposto in 20 s ($1)"
+    log "draw: eips non ha risposto in 20 s ($*)"
     return 1
+}
+
+# Disegna un PNG: `eips -f -g <file>` (l'immagine dev'essere a 8 bit, regola 12).
+draw_file() {
+    eips_guarded -f -g "$1"
 }
 
 # Disegna il pannello gia' scaricato (senza rete: serve anche al warm-up).
@@ -832,6 +1060,68 @@ draw_battery_warning() {
         return 1
     fi
     draw_file "$BATTERY_IMAGE"
+}
+
+# Guardiano: un secondo processo accanto al ciclo, perche' un ciclo morto non puo' disegnare il
+# proprio avviso. Ogni GUARD_SECONDS confronta l'orologio di parete con `/proc/uptime`, che sul K4
+# **non** conta il tempo sospeso: se il device ha dormito non e' un guasto, se e' rimasto sveglio con
+# il battito fermo oltre l'attesa dichiarata piu' il margine, allora il ciclo e' fermo davvero.
+# Legge solo /tmp e /proc: nessuna lettura che possa finire in D state, come e' successo al ciclo.
+guard() {
+    while [ ! -f "$STOP_FILE" ]; do
+        sleep "$GUARD_SECONDS"
+        [ -f "$STOP_FILE" ] && break
+        guard_state="$(cat "$STATE_FILE" 2>/dev/null)"
+        case "$guard_state" in
+            done) break ;;
+        esac
+        guard_expected=0
+        case "$guard_state" in
+            sleeping:* | waiting:*)
+                guard_expected="${guard_state#*:}"
+                ;;
+        esac
+        case "$guard_expected" in
+            '' | *[!0-9]*) guard_expected=0 ;;
+        esac
+        guard_up="$(cat /proc/uptime 2>/dev/null)"
+        guard_up="${guard_up%% *}"
+        guard_up="${guard_up%%.*}"
+        case "$guard_up" in
+            '' | *[!0-9]*) guard_up=0 ;;
+        esac
+        guard_now="$(date +%s)"
+        guard_wall_delta=$((guard_now - ${guard_prev_wall:-0}))
+        guard_up_delta=$((guard_up - ${guard_prev_up:-0}))
+        guard_prev_wall="$guard_now"
+        guard_prev_up="$guard_up"
+        if [ "$guard_wall_delta" -gt $((guard_up_delta + HIDDEN_SLEEP_SECONDS)) ]; then
+            # Il device ha dormito in questo intervallo (parete avanti, uptime quasi fermo): il
+            # battito fermo e' il sonno, non un guasto.
+            continue
+        fi
+        guard_beat="$(cat "$BEAT_FILE" 2>/dev/null)"
+        case "$guard_beat" in
+            '' | *[!0-9]*) guard_beat=0 ;;
+        esac
+        guard_age=$((guard_now - guard_beat))
+        guard_limit=$((guard_expected + GUARD_MARGIN))
+        [ "$guard_age" -le "$guard_limit" ] && continue
+        guard_pid="$(cat "$PID_FILE" 2>/dev/null)"
+        log "guard: ciclo fermo da ${guard_age}s (stato=${guard_state:-?}, attesa=${guard_expected}s, $(pid_note "$guard_pid"))"
+        # Il tasto accensione torna a funzionare: e' l'unica via di recupero senza reset lungo.
+        # Fire-and-forget come ogni LIPC (regole 32-34): puo' restare in D state, il guardiano no.
+        ( allow_sleep ) >/dev/null 2>&1 &
+        if [ -f "$STUCK_IMAGE_TMP" ]; then
+            draw_file "$STUCK_IMAGE_TMP"
+        elif [ -f "$STUCK_IMAGE" ]; then
+            draw_file "$STUCK_IMAGE"
+        else
+            log "guard: avviso a schermo assente ($STUCK_IMAGE)"
+        fi
+        log "guard: avviso disegnato, esco"
+        break
+    done
 }
 
 start_loop() {
@@ -877,18 +1167,44 @@ stop_loop() {
         # `kill` chiude subito, senza aspettare la fine del sleep: altrimenti il pannello ricopre KUAL
         # per altri 15 s e fermare il ciclo diventa una corsa.
         kill "$loop_pid" 2>/dev/null
-        # Il trap non scatta sul `kill` in ash: il pid va rimosso qui, altrimenti resta orfano e un
-        # pid riusato da un altro processo farebbe credere al ciclo ancora attivo.
-        rm -f "$PID_FILE"
-        log "loop: fermato (pid $loop_pid)"
-        # Senza ciclo il salvascherino puo' tornare. Fire-and-forget: `lipc` puo' restare in D state
-        # e "Ferma ciclo" non deve appendersi (regola 32); nel caso peggiore la proprieta' resta a 1 e
-        # si riporta a 0 con la voce di menu "Riattiva salvascherino".
+        # Un processo in D state non muore con `kill`. Si aspetta qualche secondo e si guarda: se e'
+        # ancora li', il pid file RESTA — un secondo ciclo non deve partire sopra un orfano che puo'
+        # sbloccarsi e riprendere a sospendere. Il recupero, allora, e' il riavvio.
+        stop_waited=0
+        while [ "$stop_waited" -lt 3 ]; do
+            kill -0 "$loop_pid" 2>/dev/null || break
+            sleep 1
+            stop_waited=$((stop_waited + 1))
+        done
+        if kill -0 "$loop_pid" 2>/dev/null; then
+            log "loop: pid $loop_pid non risponde ($(pid_note "$loop_pid")): resta in $PID_FILE, serve un riavvio"
+        else
+            # Il trap non scatta sul `kill` in ash: il pid va rimosso qui, altrimenti resta orfano e un
+            # pid riusato da un altro processo farebbe credere al ciclo ancora attivo.
+            rm -f "$PID_FILE"
+            log "loop: fermato (pid $loop_pid)"
+        fi
+        # Senza ciclo il salvascherino puo' tornare — anche quando il ciclo non muore: e' proprio il
+        # caso in cui serve, perche' con `preventScreenSaver=1` il tasto accensione e' ignorato.
+        # Fire-and-forget: `lipc` puo' restare in D state e "Ferma ciclo" non deve appendersi
+        # (regola 32); nel caso peggiore la proprieta' resta a 1 e si riporta a 0 con la voce di menu
+        # "Riattiva salvascherino".
         ( allow_sleep ) >/dev/null 2>&1 &
     else
         rm -f "$PID_FILE"
         log "loop: non in esecuzione"
     fi
+    # Il guardiano del ciclo ha un pid suo e va fermato con lui.
+    guard_pid="$(cat "$GUARD_PID_FILE" 2>/dev/null)"
+    case "$guard_pid" in
+        '' | *[!0-9]*)
+            ;;
+        *)
+            kill "$guard_pid" 2>/dev/null
+            rm -f "$GUARD_PID_FILE"
+            log "loop: guardiano fermato (pid $guard_pid)"
+            ;;
+    esac
 }
 
 # Ciclo autonomo: disegna, chiede al server la cadenza (`/next`), sospende il device con l'RTC e al
@@ -908,7 +1224,7 @@ start_cycle() {
         return 1
     fi
     if loop_running; then
-        log "cycle: gia' in esecuzione (pid $(cat "$PID_FILE"))"
+        log "cycle: gia' in esecuzione ($(pid_note "$(cat "$PID_FILE")"))"
         return 0
     fi
     rm -f "$STOP_FILE"
@@ -922,6 +1238,16 @@ start_cycle() {
     # pannello, e il log si legge accanto al pannello senza conversioni a mente.
     sync_clock
     log "cycle: avvio (versione=$SCRIPT_VERSION, giri=$max_rounds, 0=infinito, ultima-riga=${previous:-vuoto})"
+    # Copia dell'avviso in tmpfs, fire-and-forget: disegnarlo non deve dipendere dal FAT se il bus si
+    # blocca (il 2026-12-29 anche il menu KUAL, che legge `menu.json` da /mnt/us, era bianco).
+    if [ -f "$STUCK_IMAGE" ]; then
+        ( cat "$STUCK_IMAGE" >"$STUCK_IMAGE_TMP" 2>/dev/null ) &
+    fi
+    # Il guardiano vive accanto al ciclo con un pid suo: sorveglia il battito e, se il ciclo non da'
+    # piu' segni di vita, disegna l'avviso e restituisce il tasto accensione.
+    ( trap 'rm -f "$GUARD_PID_FILE"' 0; guard ) &
+    echo $! >"$GUARD_PID_FILE"
+    heartbeat awake
     (
         trap 'rm -f "$PID_FILE"' 0
         battery_last=0
@@ -930,10 +1256,9 @@ start_cycle() {
         # o l'MMC/ar6k ha protestato, la riga e' qui e non serve piu' ricostruirlo dal volume USB.
         report dmesg_boot sh -c "dmesg 2>/dev/null | grep -i -e wdog -e mmc0 -e suspend -e resume | tail -n 20"
         # `powerd` addormenta il device da solo dopo ~600 s di inattivita' e quel sonno non ha un
-        # allarme: chiedergli di non farlo e' l'unica difesa vera (con la proprieta' attiva ignora la
-        # propria richiesta, "Prevent screen saver set. Ignoring power button"). Fire-and-forget,
-        # perche' `lipc` puo' restare in D state e il ciclo non deve aspettarlo (regole 32-34).
-        ( keep_awake ) >/dev/null 2>&1 &
+        # allarme. La difesa e' `preventScreenSaver=1`, ma SOLO nelle attese lunghe sveglie: qui
+        # si comincia da 0, cosi' se il ciclo muore il tasto accensione risponde (regola 41).
+        set_screen_saver 0
         # Allarme di sicurezza per la prima finestra sveglia: warm-up piu' primo `/next`.
         arm_fallback
         # Batteria nota PRIMA del primo giro: cadenza e sospensione dipendono da lei, e campionarla
@@ -1008,24 +1333,39 @@ start_cycle() {
                 # 08:16:18, dopo i 1800 s di `critical_wait`, lasciando mezz'ora di pannello vecchio.
                 log "cycle: attesa $wait_s s (batteria critica, niente sospensione)"
                 draw_battery_warning
+                # Attesa lunga sveglia: qui `preventScreenSaver=1` serve (regola 36) e il battito
+                # dichiara al guardiano quanto puo' durare.
+                set_screen_saver 1
+                heartbeat "waiting:$wait_s"
                 critical_wait "$wait_s"
             else
                 log "cycle: sospensione $wait_s s"
                 if suspend_preflight; then
+                    # Si torna a dormire: la proprieta' va a 0, cosi' se il ciclo muore il tasto
+                    # accensione risponde e il device si recupera senza il reset lungo (regola 41).
+                    set_screen_saver 0
+                    heartbeat "sleeping:$wait_s"
                     if ! suspend_rtc "$wait_s"; then
                         log "cycle: sospensione non riuscita, attendo con sleep"
+                        set_screen_saver 1
+                        heartbeat "waiting:$wait_s"
                         sleep "$wait_s"
                     fi
                 else
                     log "cycle: sospensione rinviata ($preflight_reason), attendo con sleep"
                     # L'informazione e' stata usata una volta: al prossimo giro si torna a sospendere.
                     last_suspend_aborted=0
+                    # Attesa lunga sveglia: senza `preventScreenSaver=1` `powerd` sospenderebbe senza
+                    # allarme RTC (regola 36). Il battito dice al guardiano quanto puo' durare.
+                    set_screen_saver 1
+                    heartbeat "waiting:$wait_s"
                     sleep "$wait_s"
                 fi
             fi
             [ -f "$STOP_FILE" ] && break
             # Finestra "sveglia": orologio di parete e uptime presi insieme, per accorgersi di un sonno
             # che non abbiamo chiesto noi (vedi `hidden_sleep`).
+            heartbeat awake
             awake_wall_start="$(date +%s)"
             awake_up_start="$(uptime_seconds)"
             if [ "$battery_state" = "critica" ]; then
@@ -1085,6 +1425,10 @@ start_cycle() {
                 break
             fi
         done
+        # Il ciclo e' finito: il guardiano lo legge e si ferma senza gridare, e la proprieta' torna
+        # a 0 (se era a 1 per un'attesa interrotta dallo stop).
+        heartbeat done
+        set_screen_saver 0
         log "cycle: terminato"
     ) &
     echo $! >"$PID_FILE"
@@ -1183,7 +1527,7 @@ hidden_sleep() {
 # pendenti, e la sospensione successiva lo sostituisce col valore giusto. Se invece a sospendere e'
 # stato `powerd` — che non arma niente — e' l'unica cosa che ci riporta su.
 arm_fallback() {
-    fallback_base="$(cat "$RTC_DIR/since_epoch" 2>/dev/null)"
+    fallback_base="$(io_read "$RTC_DIR/since_epoch" 2)" || fallback_base=""
     case "$fallback_base" in
         '' | *[!0-9]*)
             log "arm_fallback: since_epoch non leggibile ($fallback_base)"
@@ -1191,8 +1535,8 @@ arm_fallback() {
             ;;
     esac
     fallback_ts=$((fallback_base + FALLBACK_SECONDS))
-    echo 0 >"$RTC_WAKEALARM" 2>/dev/null
-    if ! echo "$fallback_ts" >"$RTC_WAKEALARM" 2>/dev/null; then
+    io_write "$RTC_WAKEALARM" 0 2 || log "arm_fallback: disarmo non riuscito, provo comunque"
+    if ! io_write "$RTC_WAKEALARM" "$fallback_ts" 2; then
         log "arm_fallback: scrittura di $fallback_ts in $RTC_WAKEALARM fallita"
         return 1
     fi
@@ -1202,9 +1546,9 @@ arm_fallback() {
 
 rtc_info() {
     for rtc in /sys/class/rtc/rtc0 /sys/class/rtc/rtc1; do
-        name="$(cat "$rtc/name" 2>/dev/null)"
-        since="$(cat "$rtc/since_epoch" 2>/dev/null)"
-        alarm="$(cat "$rtc/wakealarm" 2>/dev/null)"
+        name="$(io_read "$rtc/name" 2)" || name=""
+        since="$(io_read "$rtc/since_epoch" 2)" || since=""
+        alarm="$(io_read "$rtc/wakealarm" 2)" || alarm=""
         log "rtc_info: $rtc name=$name since_epoch=$since wakealarm=${alarm:-vuoto}"
     done
 }
@@ -1213,19 +1557,20 @@ rtc_info() {
 # tempo. Se non e' sospeso, un allarme che scade non fa nulla.
 rtc_arm() {
     seconds=${1:-120}
-    base="$(cat "$RTC_DIR/since_epoch" 2>/dev/null)"
+    base="$(io_read "$RTC_DIR/since_epoch" 2)" || base=""
+    case "$base" in
+        '' | *[!0-9]*)
+            log "rtc_arm: since_epoch non leggibile ($base)"
+            return 1
+            ;;
+    esac
     wake_ts=$((base + seconds))
-    echo 0 >"$RTC_WAKEALARM" 2>/tmp/rtc_err
-    err_disarm="$(cat /tmp/rtc_err 2>/dev/null)"
-    if echo "$wake_ts" >"$RTC_WAKEALARM" 2>/tmp/rtc_err; then
-        rc=0
-    else
-        rc=$?
-    fi
-    err="$(cat /tmp/rtc_err 2>/dev/null)"
-    armed="$(cat "$RTC_WAKEALARM" 2>/dev/null)"
-    log "rtc_arm: base=$base wake_ts=$wake_ts write_rc=$rc err=${err:-nessuno} disarm_err=${err_disarm:-nessuno} riletto=${armed:-vuoto}"
-    rm -f /tmp/rtc_err
+    io_write "$RTC_WAKEALARM" 0 2
+    disarm_rc=$?
+    io_write "$RTC_WAKEALARM" "$wake_ts" 2
+    write_rc=$?
+    armed="$(io_read "$RTC_WAKEALARM" 2)" || armed=""
+    log "rtc_arm: base=$base wake_ts=$wake_ts write_rc=$write_rc disarm_rc=$disarm_rc riletto=${armed:-vuoto}"
 }
 
 # Programma il risveglio e sospende. Il timestamp va scritto in `rtc1/wakealarm` **nel tempo di
@@ -1247,22 +1592,31 @@ suspend_rtc() {
         log "suspend_rtc: $RTC_WAKEALARM assente"
         return 1
     fi
-    base="$(cat "$RTC_DIR/since_epoch" 2>/dev/null)"
+    base="$(io_read "$RTC_DIR/since_epoch" 2)" || base=""
     case "$base" in
         '' | *[!0-9]*)
-            log "suspend_rtc: since_epoch non leggibile ($base)"
+            # Non si arma alla cieca: con `since_epoch` muto (I2C del PMIC che non risponde) il
+            # timestamp sarebbe sbagliato. Il 2026-12-29 il ciclo si e' fermato proprio qui.
+            log "suspend_rtc: since_epoch non leggibile ($base), non sospendo"
             return 1
             ;;
     esac
     wake_ts=$((base + seconds))
+    # Questa riga sta PRIMA delle scritture: e' il punto di non ritorno. Se il log finisce qui, il
+    # blocco e' nella scrittura su `wakealarm` e non nella sospensione. Prima del 2026-12-29 veniva
+    # dopo, e l'ultima riga diceva solo `cycle: sospensione N s`.
+    log "suspend_rtc: base=$base wakealarm=$wake_ts (tra $seconds s)"
     # `0` disarma un allarme eventualmente rimasto da un test precedente.
-    echo 0 >"$RTC_WAKEALARM" 2>/dev/null
-    if ! echo "$wake_ts" >"$RTC_WAKEALARM" 2>&1; then
-        log "suspend_rtc: scrittura di $wake_ts in $RTC_WAKEALARM fallita"
+    io_write "$RTC_WAKEALARM" 0 2 || log "suspend_rtc: disarmo non riuscito, provo comunque"
+    if ! io_write "$RTC_WAKEALARM" "$wake_ts" 2; then
+        log "suspend_rtc: scrittura di $wake_ts in $RTC_WAKEALARM fallita, non sospendo"
         return 1
     fi
-    armed="$(cat "$RTC_WAKEALARM" 2>/dev/null)"
-    log "suspend_rtc: base=$base wakealarm=$wake_ts (tra $seconds s), riletto=${armed:-vuoto}"
+    armed="$(io_read "$RTC_WAKEALARM" 2)" || armed=""
+    if [ -n "$armed" ] && [ "$armed" != "$wake_ts" ]; then
+        # La rilettura di solito e' vuota (driver); quando risponde, deve dire il nostro valore.
+        log "suspend_rtc: riletto $armed invece di $wake_ts"
+    fi
     if [ -z "$armed" ] && [ "${rtc_readback_warned:-0}" -eq 0 ]; then
         # `pmic_rtc` non supporta la rilettura: la scrittura non da errore ma `cat` torna vuoto.
         # Si prova comunque, perche' e' l'unico modo di sapere se l'allarme e' stato armato.
@@ -1317,12 +1671,27 @@ suspend_preflight() {
         preflight_reason="sospensione precedente abortita"
         return 1
     fi
-    if wait_link 20; then
+    wait_link 20
+    link_rc=$?
+    if [ "$link_rc" -eq 2 ]; then
+        # sysfs muto: della radio non si sa nulla, e armare l'allarme su uno stato sconosciuto e' la
+        # condizione in cui il resume non torna. Si resta svegli (`sleep`), come per l'interfaccia
+        # assente: costa batteria, non il device.
+        preflight_reason="sysfs non risponde ($(wifi_note))"
+        return 1
+    fi
+    if [ "$link_rc" -eq 0 ]; then
         # Quiete: l'ar6k chiude il reload del firmware (`firmware mmc0:0001:1: parent ... should not be
         # sleeping`) prima di dormire, altrimenti il resume parte con l'MMC a meta' e si impicca.
         sleep 5
-        if link_up; then
+        link_up
+        link_rc=$?
+        if [ "$link_rc" -eq 0 ]; then
             return 0
+        fi
+        if [ "$link_rc" -eq 2 ]; then
+            preflight_reason="sysfs non risponde durante la quiete"
+            return 1
         fi
         preflight_reason="link caduto durante la quiete ($(wifi_note))"
         return 1

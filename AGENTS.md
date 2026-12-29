@@ -153,9 +153,11 @@ config.toml -> collect() -> PanelData -> render_panel() -> PNG / HTTP
    prima si era morti dentro la sospensione. Dal 2026-12-03 l'invariante ha due gambe in più: **nessun sonno
    deve restare senza allarme** (`arm_fallback` ri-arma l'RTC a 120 s dopo ogni risveglio, così un sonno non
    nostro rientra entro due minuti invece che entro ore) e **`powerd` non deve decidere lui**
-   (`preventScreenSaver=1` in fire-and-forget all'avvio, `0` allo stop: con quella proprietà ignora la
-   propria richiesta di sospensione, mentre il suo standby non arma nulla e l'unica sveglia resta il tasto).
-   La spia è la riga `sonno non armato dal ciclo di Ns`, misurata come parete meno `/proc/uptime`.
+   (`preventScreenSaver` a 1 solo durante le attese lunghe sveglie — `sleep` di rinvio e
+   `critical_wait` — e a 0 mentre si dorme con l'RTC: con quella proprietà `powerd` ignora la propria
+   richiesta di sospensione, ma tenerla a 1 sempre significa che a ciclo morto il **tasto accensione è
+   ignorato** e l'unica uscita è il reset lungo, come il 2026-12-29). La spia è la riga
+   `sonno non armato dal ciclo di Ns`, misurata come parete meno `/proc/uptime`.
 
 16. **La batteria è un dato operativo e l'interfaccia di rete è una condizione, non una nota.** Il gauge
    del K4 si ferma a 0% e il device continua (213 campioni a 0% in due giorni nel log del 2026-12-19),
@@ -180,6 +182,37 @@ config.toml -> collect() -> PanelData -> render_panel() -> PNG / HTTP
    anche dentro il ciclo (`rounds % 100`) con tetto **20000** righe (coda 10000): con 1000 righe e
    cinque-sei righe per giro la storia copriva meno di quattro ore, e la mattina del 22/12 era già
    stata tagliata quando si è andati a leggerla.
+
+   stata tagliata quando si è andati a leggerla.
+
+17. **L'I/O che può dormire non tocca il ciclo: sentinella, non `wait`.** Il 2026-12-29 il log finisce con
+   `cycle: sospensione 3600 s` e per 13 ore non aggiunge una riga: mancano `sospensione rinviata`,
+   `sospendo comunque`, ogni `suspend_rtc: base=` e ogni errore, quindi il ciclo è morto fra quel log e
+   l'armamento dell'allarme, sopra una lettura o scrittura di `rtc1` (I²C del PMIC) o del link. Il device
+   è rimasto **sveglio** (nessun `echo mem`), pannello fermo alle 01:04 e batteria in discesa; il tasto
+   accensione era ignorato da `preventScreenSaver=1` e il menu KUAL dell'estensione si apriva **bianco**
+   (legge `menu.json` da `/mnt/us`: lo stesso bus). Da qui: `io_read`/`io_write` (figlio + sentinella in
+   `/tmp` + tetto) per sysfs e per il nodo RTC; `lipc_get`/`lipc_set` con la sentinella invece di
+   `sleep` + `kill -9` + `wait`; `report` protetto, così nessuna voce di menu (`inventory`, `diag`,
+   `eips -i`, `ip link`, `powerd_test`) può restare appesa; `eips_guarded` per ogni disegno, `show` e
+   `images` compresi; `battery_percent` che passa da `battery_sample`. `link_up` ha **tre** esiti (0 su,
+   1 giù, 2 sysfs muto) e "non lo so" non autorizza a dormire: `suspend_preflight` rinvia con `sleep`,
+   `update_panel` torna 2. `suspend_rtc` scrive `base=… wakealarm=…` **prima** delle scritture (punto di
+   non ritorno leggibile) e non arma nulla se `since_epoch` non si legge. `stop` conserva `dashboard.pid`
+   se dopo il `kill` il processo è ancora vivo: un secondo ciclo sopra un orfano in D state che si
+   sblocca = due cicli che si contendono framebuffer e sospensione.
+
+18. **Un ciclo morto non può disegnare il proprio avviso: c'è un guardiano.** `start_cycle` lancia accanto
+   al ciclo un secondo processo (`guard`, pid in `dashboard.guard.pid`) che ogni 30 s confronta parete e
+   `/proc/uptime` (che sul K4 **non** conta il tempo sospeso) e legge un battito in `/tmp` (tmpfs, nessun
+   bus): `heartbeat` scrive `date +%s` e lo stato (`awake`, `waiting:N` prima di `sleep` e `critical_wait`,
+   `sleeping:N` prima di `suspend_rtc`, `done` all'uscita). Se il battito è più vecchio di attesa + 300 s
+   **e** il device è rimasto sveglio, il guardiano azzera `preventScreenSaver` (tasto libero), disegna
+   `cycle-stuck.png` («Pannello fermo / Riavvia il Kindle», con l'istruzione per 20 s sul pulsante) ed
+   esce. Il PNG lo genera `kindle/make_battery_panel.py` insieme a `battery-low.png`; una copia in `/tmp`
+   è fatta all'avvio del ciclo, perché se è il bus MMC a bloccarsi anche il PNG sul FAT non si legge — ed
+   è lo stesso motivo per cui il menu KUAL era bianco. `stop_loop` ferma guardiano e ciclo. Il guardiano
+   non legge niente che possa dormire: solo `/tmp` e `/proc`.
 
 ### Configurazione
 
@@ -390,6 +423,21 @@ era scesa 78% → 7% → **0%** (dal 17/12 08:23, 213 campioni) senza mai un `ca
 due giorni a fondo scala e la radio è morta due minuti dopo un campione a `batteria=0%`. Da lì la guardia
 sull'assenza dell'interfaccia, le due soglie di batteria con l'avviso a schermo, e `trim_log` anche dentro
 il ciclo.
+
+**Ottava puntata: il 2026-12-29 il ciclo è morto sveglio, e il tasto non rispondeva.** Il log (19.497 righe,
+ciclo avviato il 24/12 13:13, 1803 giri) si ferma con `cycle: sospensione 3600 s` alle 01:04:35 e non scrive
+più nulla per 13 ore. Mancano `sospensione rinviata`, `sospendo comunque`, ogni `suspend_rtc: base=` e ogni
+errore: il ciclo è morto fra quel log e l'armamento dell'allarme, cioè sopra `cat since_epoch`, `echo` su
+`wakealarm`, `cat wakealarm` (I²C del PMIC) o la lettura del link — tutte operazioni che possono restare in
+**D state**, dove `kill -9` non libera nulla. Il device è rimasto **sveglio** (nessun `echo mem`): pannello
+fermo alle 01:04, batteria al 7%, e l'unica uscita è stato tenere premuto il pulsante 20 s, perché
+`preventScreenSaver=1` faceva **ignorare il tasto accensione** a `powerd`. Il menu KUAL dell'estensione si
+apriva **bianco**: legge `menu.json` da `/mnt/us`, e con il bus in stallo quella lettura non torna. Difese
+(vedi invarianti 17 e 18): sentinelle su ogni I/O che può dormire, `link_up` a tre esiti, riga `base=` prima
+delle scritture, `preventScreenSaver` a 1 solo nelle attese lunghe, guardiano con `cycle-stuck.png` e pid
+conservato quando il processo non muore. Resta un dato **non** misurabile a posteriori: quale delle quattro
+operazioni si sia bloccata — lo dirà la riga nuova, e `inventory` → `processi_stato` (`state`, `wchan`) se il
+caso ricapita con il device ancora recuperabile.
 
 Conseguenza di progetto: **il ciclo nativo è la visualizzazione predefinita** e il browser è il ripiego
 (`/panel.html` con meta refresh, tela 600x800 come il device). La voce **Avvia pannello (ciclo RTC)** è la prima del

@@ -143,17 +143,19 @@ $rendered = $template.Replace("__HOST__", $HostAddress).Replace("__PORT__", "$po
 $rendered = $rendered -replace "`r`n", "`n"
 if (-not $rendered.EndsWith("`n")) { $rendered += "`n" }
 
-# L'avviso "batteria scarica" e' un PNG 600x800 a 8 bit generato da Python con gli stessi TTF del
-# pannello (eips vuole quel formato, regola 12). Si rigenera qui invece di versionare il binario,
-# cosi' il testo dell'avviso non puo' invecchiare. Se la generazione fallisce il deploy prosegue:
-# senza il file il ciclo tiene l'ultimo pannello e lo scrive nel log.
+# Gli avvisi a tutto schermo (batteria critica, ciclo fermo) sono PNG 600x800 a 8 bit generati da
+# Python con gli stessi TTF del pannello (eips vuole quel formato, regola 12). Si rigenerano qui
+# invece di versionare i binari, cosi' il testo non puo' invecchiare. Se la generazione fallisce il
+# deploy prosegue: senza `battery-low.png` il ciclo tiene l'ultimo pannello e lo scrive nel log,
+# senza `cycle-stuck.png` lo dice il guardiano.
 $batteryPanel = Join-Path $sourceDir "battery-low.png"
+$stuckPanel = Join-Path $sourceDir "cycle-stuck.png"
 try {
     & $pythonExe (Join-Path $PSScriptRoot "make_battery_panel.py") | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "uscita $LASTEXITCODE" }
-    Write-Host ("avviso batteria: generato ({0}B)" -f (Get-Item -LiteralPath $batteryPanel).Length)
+    Write-Host ("avvisi: generati (batteria {0}B, ciclo fermo {1}B)" -f (Get-Item -LiteralPath $batteryPanel).Length, (Get-Item -LiteralPath $stuckPanel).Length)
 } catch {
-    Write-Warning "avviso batteria non generato ($($_.Exception.Message)): il ciclo usera' l'ultimo pannello"
+    Write-Warning "avvisi non generati ($($_.Exception.Message)): ciclo e guardiano useranno l'ultimo pannello"
 }
 
 $target = Join-Path $KindleDrive "extensions\dashboard"
@@ -194,6 +196,8 @@ if ($DryRun) {
     # L'avviso di batteria e' un file che deve arrivare sul device: in DryRun si dice se c'e'.
     $batteryState = if (Test-Path -LiteralPath $batteryPanel) { "pronto ($((Get-Item -LiteralPath $batteryPanel).Length)B)" } else { "ASSENTE" }
     Write-Host "Avviso batteria: $batteryState"
+    $stuckState = if (Test-Path -LiteralPath $stuckPanel) { "pronto ($((Get-Item -LiteralPath $stuckPanel).Length)B)" } else { "ASSENTE" }
+    Write-Host "Avviso ciclo fermo: $stuckState"
     return
 }
 
@@ -204,6 +208,11 @@ if (Test-Path -LiteralPath $batteryPanel) {
     Copy-Item -LiteralPath $batteryPanel -Destination $target -Force
 } else {
     Write-Warning "battery-low.png assente: sul device manchera' l'avviso di batteria scarica"
+}
+if (Test-Path -LiteralPath $stuckPanel) {
+    Copy-Item -LiteralPath $stuckPanel -Destination $target -Force
+} else {
+    Write-Warning "cycle-stuck.png assente: a ciclo fermo il guardiano non potra' mostrare cosa fare"
 }
 [System.IO.File]::WriteAllText($scriptPath, $rendered, (New-Object System.Text.UTF8Encoding($false)))
 Write-Host "Estensione copiata in $target"

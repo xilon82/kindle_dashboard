@@ -759,8 +759,9 @@ Le tre lezioni sono finite nel codice, non solo nei documenti:
 - **un comando che parla con i demoni del framework va messo sotto watchdog**: applicato il fix qui
   sopra, alle 20:31 del 2026-12-01 il ciclo è rimasto appeso 23 minuti dentro `lipc-get-prop`, con il
   device sveglio e venti righe di log in meno (la successiva era lo stop manuale). `lipc_get`/`lipc_set`
-  ora hanno lo stesso `sleep` + `kill -9` di `fetch_url`, e l'output va in `/tmp` perché `kill` su una
-  pipe non libera il processo;
+  ebbero lo stesso `sleep` + `kill -9` di `fetch_url`, con l'output in `/tmp` perché `kill` su una pipe
+  non libera il processo — e dal 2026-12-29 usano la **sentinella**, perché `kill -9` non libera un D
+  state (vedi l'ultimo punto);
 - **ma il watchdog non basta, e LIPC non sta nel percorso del ciclo**: la sera stessa due buchi
   (11m40s e 30m32s) nel mezzo di `wait_wifi`, con `rc=1` e non `137` — in **D state** un processo non
   muore con `kill -9`. `cmState` è quindi solo diagnostica: `update_panel` riprova con attese crescenti
@@ -804,6 +805,25 @@ Le tre lezioni sono finite nel codice, non solo nei documenti:
   condizione del pre-flight (senza interfaccia si usa `sleep`), la batteria bassa dirada i risvegli e
   quella critica ferma radio e sospensione mostrando `battery-low.png` (600x800, `L`, generato con gli
   stessi TTF del pannello), e `trim_log` gira anche nel ciclo.
+- **e il 2026-12-29 il ciclo è morto sveglio, con il tasto accensione inerte.** Il log (19.497 righe, un
+  solo `cycle: avvio` il 24/12, 1803 giri) finisce con `cycle: sospensione 3600 s` e per 13 ore non
+  aggiunge niente. Non è un sonno: manca `sospensione...`, manca ogni `risvegliato`, e mancano anche
+  `sospensione rinviata` e `sospendo comunque`, quindi il processo si è fermato **fra** quei due log,
+  cioè dentro l'armamento dell'allarme: `cat since_epoch`, `echo` su `wakealarm`, `cat wakealarm` (I²C
+  del PMIC) o la lettura del link. Tutte operazioni che possono restare in **D state**, dove `kill -9`
+  non libera: è la stessa famiglia di `lipc`, `wget` ed `eips`, ma stavolta la sorgente era sysfs.
+  Il device è rimasto sveglio, lo schermo fermo sull'immagine delle 01:04 e la batteria in discesa; il
+  menu KUAL dell'estensione si apriva **bianco**, perché legge `menu.json` da `/mnt/us` e con il bus in
+  stallo quella lettura non torna — la stessa ragione per cui il pannello non si scaricava. E il tasto
+  accensione non rispondeva, perché `preventScreenSaver=1` fa *ignorare* il pulsante a `powerd`:
+  l'unica uscita è stato il reset lungo. Le difese: sentinelle su ogni I/O che può dormire (con `report`
+  protetto, `eips_guarded`, `battery_percent` che passa dal campione protetto e le **lettere** di LIPC
+  rifatte con la sentinella), `link_up` a tre esiti dove "non lo so" non autorizza a dormire, la riga
+  `base=… wakealarm=…` spostata **prima** delle scritture (è il punto di non ritorno), la proprietà a 1
+  solo nelle attese lunghe sveglie, e un **guardiano** accanto al ciclo che dal battito in `/tmp` capisce
+  se il device ha dormito o se il ciclo è fermo, rende il tasto e disegna `cycle-stuck.png`. Restano due
+  cose da misurare sul device: quale delle quattro operazioni si fosse bloccata (lo dirà l'ultima riga
+  del log, con `base=` prima delle scritture) e il comportamento del guardiano (C18/C19 nella matrice).
 
 ---
 
@@ -863,6 +883,8 @@ subito (era già successo). Il totale lo stampa `python -m pytest -q`.
 | Accenti corrotti negli script del Kindle | `Get-Content -Raw` legge UTF-8 come ANSI | `ReadAllText(..., UTF8)` + LF |
 | A batteria scarica il pannello resta fermo e l'avviso non compare | `battery-low.png` era copiato in `extensions/dashboard` e cercato in `$WORK_DIR`; l'avviso era disegnato **dopo** i 1800 s di attesa | `EXTENSION_DIR` come unica fonte (con test che lega la destinazione del deploy), `draw_battery_warning` prima di `critical_wait`, isteresi fino al 10% |
 | Il pannello mostra `06:46` e il log `07:46` | il device aveva il fuso a UTC+2 con l'**epoch corretto**; il PNG porta l'ora del server | `/time` + `sync_clock`: `TZ` (solo per il processo) per l'ora mostrata, `date -s` solo se scarta l'epoch; lo scarto finisce nel log |
+| Pannello fermo, tasto accensione muto, menu KUAL bianco | il ciclo si è bloccato in **D state** su sysfs/I²C (armamento RTC) restando sveglio; `preventScreenSaver=1` faceva ignorare il pulsante e KUAL non riusciva a leggere `menu.json` | sentinelle su ogni I/O (`io_read`/`io_write`, LIPC, `report`, `eips_guarded`), `link_up` a tre esiti, riga `base=` prima delle scritture, proprietà a 1 solo nelle attese lunghe, guardiano con `cycle-stuck.png` che rende il tasto e dice cosa fare |
+| Lo scarto d'orologio cresce e non si corregge mai | `date -s "YYYY-MM-DD HH:MM:SS"` → `date: invalid date` sul BusyBox 1.7.2, e l'exit code finiva nel log senza che nessuno lo leggesse | `clock_set` prova `@epoch`, `MMDDhhmmCCYY.ss` e ISO, e **rilegge l'epoch** per confermare |
 
 ---
 

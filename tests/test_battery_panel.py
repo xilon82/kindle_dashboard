@@ -15,9 +15,9 @@ from PIL import Image
 from kindle import make_battery_panel
 
 
-def _render(tmp_path: Path) -> Image.Image:
-    out = tmp_path / "battery-low.png"
-    assert make_battery_panel.main(["--out", str(out)]) == 0
+def _render(tmp_path: Path, kind: str = "battery") -> Image.Image:
+    out = tmp_path / f"{kind}.png"
+    assert make_battery_panel.main(["--kind", kind, "--out", str(out)]) == 0
     image = Image.open(out)
     image.load()
     return image
@@ -49,3 +49,29 @@ def test_the_warning_has_ink_and_is_not_a_blank_page(tmp_path: Path) -> None:
     # Nemmeno un rettangolo pieno: il testo deve lasciare bianco (= 255) la maggior parte della tela.
     white = image.histogram()[255]
     assert white > image.width * image.height // 2
+
+
+def test_the_stuck_panel_is_also_an_eight_bit_framebuffer_image(tmp_path: Path) -> None:
+    """Il guardiano disegna questo file con lo stesso `eips` del pannello: stessi vincoli di
+    formato, e non deve essere una pagina bianca — e' l'unica cosa che dice cosa fare quando il
+    ciclo e' fermo (2026-12-29: senza, l'uscita e' stata il reset lungo).
+    """
+    image = _render(tmp_path, "stuck")
+    assert image.size == make_battery_panel.FRAMEBUFFER == (600, 800)
+    assert image.mode == "L"
+    black = image.convert("L").histogram()[0]
+    assert black > 1000, f"solo {black} pixel neri: l'avviso sarebbe quasi bianco"
+
+
+def test_without_arguments_both_warnings_are_written(tmp_path: Path, monkeypatch) -> None:
+    """`deploy.ps1` chiama il generatore senza argomenti: se ne uscisse un solo file, sul device
+    mancherebbe l'altro avviso senza che il deploy lo dica.
+    """
+    battery = tmp_path / "battery-low.png"
+    stuck = tmp_path / "cycle-stuck.png"
+    monkeypatch.setitem(
+        make_battery_panel.PANELS, "battery", (make_battery_panel.battery_panel, battery)
+    )
+    monkeypatch.setitem(make_battery_panel.PANELS, "stuck", (make_battery_panel.stuck_panel, stuck))
+    assert make_battery_panel.main([]) == 0
+    assert battery.is_file() and stuck.is_file()

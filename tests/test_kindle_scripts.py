@@ -252,12 +252,16 @@ def test_fetch_and_draw_never_wait_for_the_child() -> None:
     template = TEMPLATE.read_text(encoding="utf-8")
     assert "wait $fetch_pid" not in template and 'wait "$fetch_pid"' not in template
     assert 'wait "$draw_pid"' not in template
-    for body_name, marker in (("fetch_url", "fetch_done"), ("draw_file", "draw_done")):
+    for body_name, marker in (("fetch_url", "fetch_done"), ("eips_guarded", "draw_done")):
         body = _function_body(template, body_name)
         assert marker in body, body_name
         assert ": >\"$" + marker + "\"" in body, f"{body_name}: il figlio deve scrivere la sentinella"
         assert "sleep 1" in body, f"{body_name}: il padre deve fare polling"
         assert "-lt 15" in body or "-lt 20" in body, f"{body_name}: manca il tetto"
+    # `draw_file` non chiama `eips` per conto suo: delega alla forma protetta, cosi' `show`,
+    # `images` e il disegno del pannello non possono divergere.
+    assert "eips_guarded -f -g" in _function_body(template, "draw_file")
+    assert '"$EIPS"' not in _function_body(template, "draw_file")
 
 
 def test_battery_sample_is_time_based_and_bounded() -> None:
@@ -287,7 +291,15 @@ def test_lipc_calls_are_bounded_by_a_watchdog() -> None:
     template = TEMPLATE.read_text(encoding="utf-8")
     assert "lipc_get() {" in template
     assert "lipc_set() {" in template
-    assert template.count('kill -9 "$lipc_pid"') == 2
+    # Il watchdog `sleep` + `kill -9` non protegge: un processo in D state non muore, e `wait` sul
+    # figlio aspetta anche lui. La difesa vera e' la sentinella, come per `fetch_url`.
+    assert 'kill -9 "$lipc_pid"' not in template
+    for body_name, limit in (("lipc_get", "-lt 3"), ("lipc_set", "-lt 10")):
+        body = _function_body(template, body_name)
+        assert "lipc_done" in body, body_name
+        assert ': >"$lipc_done"' in body, f"{body_name}: il figlio deve scrivere la sentinella"
+        assert "sleep 1" in body, f"{body_name}: il padre deve fare polling"
+        assert limit in body, f"{body_name}: manca il tetto {limit}"
     # Il valore va passato: il 2026-12-03 `lipc_set` invocava `lipc-set-prop <servizio> <proprieta'>`
     # senza il terzo argomento, quindi ogni scrittura di proprieta' Int rispondeva rc=1 e
     # `preventScreenSaver=1` non veniva impostata pur sembrando un problema del demone.
@@ -322,9 +334,11 @@ def test_a_fallback_alarm_is_armed_after_every_resume() -> None:
     assert "FALLBACK_SECONDS=120" in template
     body = _function_body(template, "arm_fallback")
     assert "RTC_WAKEALARM" in body and "since_epoch" in body
-    assert 'echo "$fallback_ts" >"$RTC_WAKEALARM"' in body
+    # Scrittura e lettura del nodo I2C passano dagli helper con sentinella: un `echo >` diretto
+    # bloccherebbe il ciclo in D state, che e' la morte del 2026-12-29.
+    assert 'io_write "$RTC_WAKEALARM" "$fallback_ts" 2' in body
     # Un allarme rimasto da prima va disarmato: `0` e' il modo documentato.
-    assert 'echo 0 >"$RTC_WAKEALARM"' in body
+    assert 'io_write "$RTC_WAKEALARM" 0 2' in body
     for forbidden in ("lipc", "powerd", "wifi"):
         assert forbidden not in body, f"arm_fallback: {forbidden}"
     # Armato subito dopo la ripresa e all'avvio del ciclo (prima finestra sveglia).
@@ -381,12 +395,39 @@ def test_the_cycle_keeps_powerd_out_of_standby_without_waiting() -> None:
     `wifi_on`) e il ciclo non deve aspettarla, quindi niente `wait` su questo percorso.
     """
     template = TEMPLATE.read_text(encoding="utf-8")
-    assert "( keep_awake ) >/dev/null 2>&1 &" in _function_body(template, "start_cycle")
     assert "( allow_sleep ) >/dev/null 2>&1 &" in _function_body(template, "stop_loop")
     # La proprieta' vive in `powerd_screen_saver`, che le due voci di menu chiamano.
     assert "preventScreenSaver" in _function_body(template, "powerd_screen_saver")
+    setter = _function_body(template, "set_screen_saver")
+    assert '( powerd_screen_saver "$1" ) >/dev/null 2>&1 &' in setter
+    # Il limite del test era cieco: cercava `wait $lipc_pid` senza virgolette mentre il template
+    # scriveva `wait "$lipc_pid"`, quindi passava su una violazione vera della regola 34.
     code = _code_lines()
-    assert "wait $lipc_pid" not in code
+    assert re.search(r"^\s*wait\b", code, re.MULTILINE) is None
+
+
+def test_the_screen_saver_property_only_rises_during_long_awake_waits() -> None:
+    """La proprieta' `preventScreenSaver` serve solo quando il device resta **sveglio e inattivo** a
+    lungo (`sleep` di rinvio, `critical_wait`): li' `powerd` sospenderebbe senza allarme (regola 36).
+    Mentre si dorme con l'RTC va a 0, cosi' — se il ciclo muore — il tasto accensione risponde: il
+    2026-12-29 con la proprieta' a 1 per tutta la vita del ciclo l'unica uscita e' stato tenere
+    premuto il pulsante 20 secondi. E una chiamata LIPC per transizione, non per giro.
+    """
+    template = TEMPLATE.read_text(encoding="utf-8")
+    cycle = _function_body(template, "start_cycle")
+    assert "( keep_awake ) >/dev/null 2>&1 &" not in cycle
+    # Si riparte da 0: qualunque cosa sia rimasta da un ciclo ucciso male, il tasto risponde.
+    assert "set_screen_saver 0" in cycle
+    assert cycle.count("set_screen_saver 1") >= 3
+    # L'ordine: prima si mette a 1 e si dichiara l'attesa, poi si dorme; prima di dormire si torna a 0.
+    assert cycle.index("set_screen_saver 1") < cycle.index('heartbeat "waiting:$wait_s"')
+    sleeping = cycle.index('heartbeat "sleeping:$wait_s"')
+    assert cycle.rindex("set_screen_saver 0", 0, sleeping) > cycle.index("log \"cycle: sospensione")
+    # Alla fine del ciclo la proprieta' torna a 0 e il guardiano lo sa.
+    assert "heartbeat done" in cycle
+    assert "set_screen_saver 0" in cycle[cycle.index("heartbeat done") :]
+    setter = _function_body(template, "set_screen_saver")
+    assert '[ "$saver_state" = "$1" ] && return 0' in setter
 
 
 def test_screen_saver_property_is_written_and_the_reason_of_a_failure_is_logged() -> None:
@@ -548,8 +589,24 @@ def test_the_cycle_aligns_the_clock_with_the_server() -> None:
     sync = _function_body(template, "sync_clock")
     assert "/time" in sync
     assert "export TZ=" in sync
-    assert "date -s" in sync
-    assert "CLOCK_SKEW_LIMIT" in sync
+    # I formati di `date -s` stanno in `clock_set`: il 2026-12-28 quello ISO e' stato rifiutato dal
+    # BusyBox 1.7.2 (`date: invalid date '2026-12-28 22:54:38'`) e lo scarto e' cresciuto per giorni.
+    assert "clock_set" in sync
+    assert "CLOCK_SKEW_LIMIT=60" in template
+    setter = "\n".join(
+        line
+        for line in _function_body(template, "clock_set").splitlines()
+        if not line.lstrip().startswith("#")
+    )
+    assert 'date -s "@$clock_target"' in setter
+    assert 'date -s "$2$3$4$5$1.$6"' in setter
+    assert 'date -s "$clock_stamp_value"' in setter
+    assert "clock_matches" in setter
+    assert "nessun formato di date -s accettato" in setter
+    # `tr '-:' '  '` non funziona: un primo argomento che inizia con `-` e' un'opzione
+    # (`tr: unrecognized option: :`), quindi il formato compatto non verrebbe mai provato.
+    assert "tr '-:'" not in setter and 'tr "-:"' not in setter
+    assert "sed 's/[-:]/ /g'" in setter
     cycle = _function_body(template, "start_cycle")
     # All'avvio (prima di datare `cycle: avvio`) e ogni cento giri, per il cambio d'ora.
     assert cycle.count("sync_clock") >= 2
@@ -592,3 +649,153 @@ def test_deploy_generates_and_ships_the_battery_warning() -> None:
     deploy = DEPLOY.read_text(encoding="utf-8-sig")
     assert "make_battery_panel.py" in deploy
     assert "battery-low.png" in deploy
+
+
+def test_every_sysfs_read_goes_through_the_sentinel() -> None:
+    """Il 2026-12-29 il ciclo si e' fermato dopo `cycle: sospensione 3600 s` senza un'altra riga per
+    13 ore: una lettura o una scrittura su sysfs/I2C (il PMIC di `rtc1`, il link di `wlan0`) resta in
+    D state, dove `kill -9` non la libera, e con lei il ciclo. Ogni lettura di stato passa da
+    `io_read`/`io_write`: figlio + sentinella in /tmp + tetto, mai `wait`. Nessun `cat` diretto su
+    sysfs e nessun `echo >` sul nodo dell'allarme.
+    """
+    template = TEMPLATE.read_text(encoding="utf-8")
+    reads = (("io_read", "io_done", '-lt "$io_limit"'), ("io_write", "write_done", '-lt "$write_limit"'))
+    for name, marker, limit in reads:
+        body = _function_body(template, name)
+        assert marker in body, name
+        assert ': >"$' + marker + '"' in body, f"{name}: il figlio deve scrivere la sentinella"
+        assert "sleep 1" in body, f"{name}: il padre deve fare polling"
+        assert limit in body, f"{name}: manca il tetto"
+    code = _code_lines()
+    for forbidden in (
+        "cat /sys/class/",
+        'cat "$iface/',
+        'cat "$rtc/',
+        'cat "$RTC_DIR/',
+        'cat "$RTC_WAKEALARM"',
+        '>"$RTC_WAKEALARM"',
+    ):
+        assert forbidden not in code, f"lettura o scrittura sysfs senza sentinella: {forbidden}"
+    # Le altre letture sysfs dirette sono dentro `inventory`, che gira sotto `report` (protetto).
+    direct = [line.strip() for line in code.splitlines() if "cat /sys" in line]
+    assert all("report " in line for line in direct), direct
+    # Chi legge stato dal kernel lo fa dagli helper.
+    readers = ("link_up", "wifi_note", "arm_fallback", "suspend_rtc", "rtc_info", "battery_capacity")
+    for name in readers:
+        body = _function_body(template, name)
+        assert "io_read" in body or "io_write" in body, name
+    # La batteria dell'inventario non chiama `powerd_test` in una pipe: passa dal campione protetto.
+    percent_code = "\n".join(
+        line
+        for line in _function_body(template, "battery_percent").splitlines()
+        if not line.lstrip().startswith("#")
+    )
+    assert "powerd_test" not in percent_code
+    assert "battery_sample" in percent_code
+    # Anche `report` gira sotto sentinella: `inventory` lancia `powerd_test`, `eips -i`, `ip link`,
+    # `dmesg` e una voce di menu appesa e' peggio di una riga mancante.
+    report = _function_body(template, "report")
+    assert "report_done" in report
+    assert ': >"$report_done"' in report
+    assert "REPORT_TIMEOUT" in report
+
+
+def test_an_unknown_link_state_keeps_the_device_awake() -> None:
+    """`link_up` aveva due esiti (su / giu') e ora ne ha tre: "non lo so" non e' "giu'". `giu'`
+    autorizza a dormire, e il 2026-12-29 il ciclo e' morto proprio mentre leggeva qui; con sysfs muto
+    il pre-flight non arma l'allarme e `update_panel` non conta un fallimento del server.
+    """
+    template = TEMPLATE.read_text(encoding="utf-8")
+    link = _function_body(template, "link_up")
+    assert link.count("|| return 2") == 2
+    wait = _function_body(template, "wait_link")
+    assert "2) return 2 ;;" in wait
+    preflight = _function_body(template, "suspend_preflight")
+    assert "sysfs non risponde" in preflight
+    assert "-eq 2" in preflight
+    body = _function_body(template, "update_panel")
+    assert "sysfs non risponde" in body
+    assert "-eq 2" in body
+
+
+def test_the_suspend_logs_the_point_of_no_return_before_writing_the_rtc() -> None:
+    """La riga `base=... wakealarm=...` deve venire PRIMA delle scritture: e' l'ultima che si legge
+    quando il log si ferma, e dice se il blocco e' nella scrittura su `wakealarm` o nella
+    sospensione. Con `since_epoch` muto non si arma nulla.
+    """
+    body = _function_body(TEMPLATE.read_text(encoding="utf-8"), "suspend_rtc")
+    assert 'io_read "$RTC_DIR/since_epoch" 2' in body
+    assert "since_epoch non leggibile" in body
+    assert "non sospendo" in body
+    arm_log = body.index('log "suspend_rtc: base=$base wakealarm=$wake_ts')
+    assert arm_log < body.index('io_write "$RTC_WAKEALARM" 0 2')
+    assert arm_log < body.index('io_write "$RTC_WAKEALARM" "$wake_ts" 2')
+
+
+def test_the_guardian_shows_what_to_do_when_the_cycle_stops_beating() -> None:
+    """Un ciclo morto non puo' disegnare il proprio avviso: il guardiano e' un secondo processo del
+    ciclo, con pid file suo. Legge solo /tmp e /proc, il ciclo dichiara l'attesa, e il guardiano
+    allerta quando il battito e' vecchio oltre attesa + margine **e** il device e' rimasto sveglio
+    (uptime), poi rende il tasto accensione e disegna l'avviso. Il 2026-12-29 senza questo l'unica
+    uscita e' stato il reset lungo.
+    """
+    template = TEMPLATE.read_text(encoding="utf-8")
+    assert "GUARD_PID_FILE=" in template and "cycle-stuck.png" in template
+    guard = _function_body(template, "guard")
+    assert "/proc/uptime" in guard
+    assert "HIDDEN_SLEEP_SECONDS" in guard
+    assert "GUARD_MARGIN" in guard
+    assert "guard: ciclo fermo" in guard
+    assert "( allow_sleep ) >/dev/null 2>&1 &" in guard
+    assert "draw_file" in guard
+    assert "done) break ;;" in guard
+    assert "STOP_FILE" in guard
+    # Nessuna lettura che possa entrare in D state: solo /tmp e /proc.
+    for forbidden in ("/sys/", "lipc_", "wget", "io_read"):
+        assert forbidden not in guard, f"guard: {forbidden}"
+    cycle = _function_body(template, "start_cycle")
+    assert "( trap 'rm -f \"$GUARD_PID_FILE\"' 0; guard ) &" in cycle
+    assert 'echo $! >"$GUARD_PID_FILE"' in cycle
+    assert 'heartbeat "sleeping:$wait_s"' in cycle
+    assert 'heartbeat "waiting:$wait_s"' in cycle
+    assert "heartbeat awake" in cycle
+    assert "date +%s" in _function_body(template, "heartbeat")
+    assert "guard_pid" in _function_body(template, "stop_loop")
+
+
+def test_the_stuck_panel_ships_where_the_guardian_looks_for_it() -> None:
+    """Stessa lezione del 22/12 sull'avviso di batteria: il percorso del file e' uno solo. Il
+    template cerca `cycle-stuck.png` in `EXTENSION_DIR`, il deploy lo copia in `extensions\\dashboard`
+    e il generatore lo scrive fra i default. Il testo dell'avviso e' ASCII: un carattere fuori
+    rango diventa un quadratino sul device (regola 19).
+    """
+    template = TEMPLATE.read_text(encoding="utf-8")
+    declared = re.search(r'^EXTENSION_DIR="([^"]+)"$', template, re.MULTILINE)
+    assert declared and declared.group(1) == "/mnt/us/extensions/dashboard"
+    assert 'STUCK_IMAGE="$EXTENSION_DIR/cycle-stuck.png"' in template
+    deploy = DEPLOY.read_text(encoding="utf-8-sig")
+    assert '$stuckPanel = Join-Path $sourceDir "cycle-stuck.png"' in deploy
+    assert "Copy-Item -LiteralPath $stuckPanel -Destination $target -Force" in deploy
+    generator = (REPO_ROOT / "kindle" / "make_battery_panel.py").read_text(encoding="utf-8")
+    assert "DEFAULT_STUCK_OUT" in generator and "cycle-stuck.png" in generator
+    assert "def stuck_panel()" in generator
+    for text in ("Pannello fermo", "Riavvia il Kindle", "tasto accensione"):
+        assert text in generator, text
+        text.encode("ascii")
+
+
+def test_stop_keeps_the_pid_when_the_process_does_not_die() -> None:
+    """`kill` non libera un processo in D state: se dopo qualche secondo il pid e' ancora vivo, il
+    pid file RESTA, altrimenti un "Avvia pannello" farebbe partire un secondo ciclo sopra un orfano
+    che puo' sbloccarsi e riprendere a sospendere. Il tasto accensione, pero', va restituito subito:
+    `allow_sleep` si chiama in ogni caso.
+    """
+    body = _function_body(TEMPLATE.read_text(encoding="utf-8"), "stop_loop")
+    assert 'kill -0 "$loop_pid" 2>/dev/null || break' in body
+    assert 'if kill -0 "$loop_pid" 2>/dev/null; then' in body
+    assert "non risponde" in body and "resta in $PID_FILE" in body
+    assert "pid_note" in body
+    assert '( allow_sleep ) >/dev/null 2>&1 &' in body
+    # Il pid che non muore non viene cancellato: `rm -f "$PID_FILE"` sta solo nel ramo in cui e' morto.
+    dead_branch = body.index("loop: fermato")
+    assert body.index('rm -f "$PID_FILE"', dead_branch) > dead_branch

@@ -287,8 +287,12 @@ Errori realmente accaduti qui, da non ripetere:
     `download fallito ( wlan0=down/0)` — la regola 31 lo attribuiva alla ricarica del firmware ar6k, ma
     quella e' una **seconda** causa dello stesso sintomo. Difese: (a) `preventScreenSaver=1` fa
     *ignorare* a `powerd` la propria richiesta di sospensione ("Prevent screen saver set. Ignoring power
-    button"), impostata dal ciclo all'avvio e azzerata allo stop, in **fire-and-forget**
-    (`( keep_awake ) >/dev/null 2>&1 &`, senza `wait`: `lipc` puo' restare in D state, regole 32-34);
+    button"), impostata dal ciclo **solo durante le attese lunghe sveglie** (`sleep` di rinvio,
+    `critical_wait`) e azzerata prima di dormire con l'RTC, in **fire-and-forget**
+    (`( powerd_screen_saver "$1" ) >/dev/null 2>&1 &` dietro `set_screen_saver`, una chiamata per
+    transizione e senza `wait`: `lipc` puo' restare in D state, regole 32-34). Tenerla a 1 per tutta la
+    vita del ciclo rende il **tasto accensione inerte** quando il ciclo muore: il 2026-12-29 l'unica
+    uscita e' stato il reset lungo (regola 41);
     (b) `arm_fallback` ri-arma l'RTC a 120 s dopo **ogni** risveglio, cosi' qualunque sonno non nostro
     rientra entro due minuti invece che entro ore; (c) il ciclo misura il sonno nascosto con parete meno
     `/proc/uptime` — che sul K4 **non** conta il tempo sospeso — e scrive `sonno non armato dal ciclo`.
@@ -356,6 +360,42 @@ Errori realmente accaduti qui, da non ripetere:
     device non ha NTP e non c'e' autostart, quindi un ciclo lungo rilegge `/time` ogni 100 giri (cambio
     d'ora). Corollario: `trim_log` va dimensionato sulla verbosita' attuale (cinque-sei righe per giro),
     non su quella di quando e' stato scritto: con tetto 1000 la mattina del fermo era gia' tagliata.
+
+41. **Anche `cat` su sysfs e su I2C finisce in D state, e le voci di menu possono restare appese.** Il
+    2026-12-29 il log finisce con `cycle: sospensione 3600 s` e per 13 ore non aggiunge una riga: mancano
+    `sospensione rinviata`, `sospendo comunque`, ogni `suspend_rtc: base=` e ogni errore di scrittura,
+    quindi il ciclo e' morto **dentro l'armamento dell'allarme** — una fra `cat since_epoch`, `echo` su
+    `wakealarm`, `cat wakealarm` (I2C del PMIC) e la lettura del link. Il device e' rimasto **sveglio**
+    (nessun `echo mem`), pannello fermo alle 01:04, batteria in discesa; il tasto accensione era
+    **ignorato** (`preventScreenSaver=1`) e il menu KUAL dell'estensione si apriva **bianco**, perche'
+    legge `menu.json` da `/mnt/us` e con il bus in stallo quella lettura non torna. Quindi: ogni
+    lettura/scrittura che puo' dormire passa da `io_read`/`io_write` (figlio + sentinella in `/tmp` +
+    tetto, **mai** `wait`); `link_up` ha tre esiti (0 su, 1 giu', **2 sysfs muto**) e con "non lo so" non
+    si sospende; `lipc_get`/`lipc_set` usano la sentinella e non piu' `sleep` + `kill -9` + `wait`;
+    `report` gira sotto sentinella (cosi' `inventory`, `diag`, `eips -i`, `ip link`, `powerd_test` non
+    appendono il menu) e ogni disegno passa da `eips_guarded` (`show` e `images` compresi). `suspend_rtc`
+    scrive la riga `base=... wakealarm=...` **prima** delle scritture: e' il punto di non ritorno, e per un
+    fermo la domanda e' sempre «qual e' l'ultima riga?». `preventScreenSaver` va a 1 **solo** nelle attese
+    lunghe sveglie e a 0 mentre si dorme, cosi' a ciclo morto il tasto risponde. Un ciclo morto non puo'
+    disegnare il proprio avviso: c'e' un **guardiano** (secondo processo, pid file suo, solo `/tmp` e
+    `/proc`) che sorveglia un battito di parete contro `/proc/uptime`, rende il tasto e disegna
+    `cycle-stuck.png` («Pannello fermo / Riavvia il Kindle», istruzione compresa). E `stop` **non** cancella
+    `dashboard.pid` se dopo il `kill` il processo e' ancora vivo: un «Avvia pannello» sopra un orfano in D
+    state che si sblocca fa due cicli che si contendono framebuffer e sospensione. Corollario pagato: il
+    test che cercava `"wait $lipc_pid"` non trovava `wait "$lipc_pid"` — la stringa va cercata **come e'
+    scritta**, o il test e' cieco (regola 39).
+
+42. **Il `date -s` del BusyBox 1.7.2 non accetta `"YYYY-MM-DD HH:MM:SS"`.** Il 2026-12-28 il log diceva
+    `clock_set exit=1: date: invalid date '2026-12-28 22:54:38'` e lo scarto del device e' cresciuto da
+    -23 s a -357 s senza mai una correzione: il rimedio c'era, falliva a ogni giro, e nessuno guardava
+    l'effetto. Ora `clock_set` prova `@epoch`, poi il formato compatto `MMDDhhmm[[CC]YY][.ss]` (ricavato
+    dall'istante del server con `%m%d%H%M%Y.%S`), poi l'ISO; logga l'esito di ognuno con `report` e
+    **rilegge l'epoch** per confermare — un `rc=0` senza effetto non e' un orologio a posto. Regola
+    generale: quando un comando di sistema cambia sintassi fra versioni (come `eips`, `wget`, `date`), si
+    verifica **l'effetto**, non l'exit code, e l'esito va nel log. Corollario pagato con un test di fumo
+    in `sh`: `tr '-:' '  '` non separa nulla (`tr: unrecognized option: :` — il primo argomento che
+    comincia con `-` e' un'opzione, su BusyBox come su GNU), quindi il formato compatto non veniva mai
+    provato; per separare si usa `sed 's/[-:]/ /g'`.
 
 ## §Workflow
 
